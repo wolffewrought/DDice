@@ -427,6 +427,65 @@ async function fire(over) {
   for (const fn of listeners.interactionCreate || []) await fn(i);
   return { i, replies: [...replies] };
 }
+// The bot's own database handle, once the walks have it (a walk on the way
+// re-opens the shim's, so findDb() may be a closed one by then).
+let walkDb = null;
+// Every custom id on an answer's buttons and menus.
+const idsInR = (r) => (r?.replies || []).flatMap(x => (x.components || []).flatMap(row => ((row._d || row).components || []).map(c => (c._d || c).customId || '')));
+const saidInR = (r) => (r?.replies || []).map(x => x.content || '').join('\n');
+// /instance, step by step (build V): the kind; standalone, or a campaign by
+// name and then a chapter ('new' or a part); an older quest's form; then
+// the roster. Returns every answer and the roster's first menu id. The
+// caller ticks and presses Open.
+async function walkInstance(o) {
+  const at = { channel: o.channel || chan, userId: o.userId || 'U1', ...(o.member ? { member: o.member } : {}) };
+  const msg = () => ({ id: nextId(), content: 'x', components: [] });
+  const steps = [];
+  const r0 = await fire({ ...at, commandName: 'instance', options: { ...(o.options || {}) } });
+  steps.push(r0);
+  const kindId = idsInR(r0).find(id => id.endsWith(`:kind:${o.kind || 'encounter'}`));
+  if (!kindId) return { r0, steps, key: null, last: r0, sel: '' };
+  const key = kindId.split(':')[1];
+  let last = await fire({ ...at, isButton: true, customId: kindId, message: msg() }); steps.push(last);
+  if (o.campaign) {
+    last = await fire({ ...at, isButton: true, customId: `ins:${key}:camp`, message: msg() }); steps.push(last);
+    const camp = (walkDb || findDb())?.prepare("SELECT id FROM campaigns WHERE guild_id='G1' AND name=?").get(o.campaign);
+    last = await fire({ ...at, isSelect: true, customId: `ins:${key}:cpick`, values: [String(camp?.id ?? 0)], message: msg() }); steps.push(last);
+    if (idsInR(last).includes(`ins:${key}:ppick`)) { last = await fire({ ...at, isSelect: true, customId: `ins:${key}:ppick`, values: [String(o.part ?? 'new')], message: msg() }); steps.push(last); }
+  } else {
+    last = await fire({ ...at, isButton: true, customId: `ins:${key}:alone`, message: msg() }); steps.push(last);
+  }
+  if ((o.kind || 'encounter') === 'legacy') {
+    if (o.since != null || o.played != null) {
+      steps.push(await fire({ ...at, isButton: true, customId: `ins:${key}:form`, message: msg() }));
+      last = await fire({ ...at, isModal: true, fromMessage: true, customId: `insf:${key}`, fields: { since: o.since || '', played: o.played || '' }, message: msg() }); steps.push(last);
+    } else { last = await fire({ ...at, isButton: true, customId: `ins:${key}:skip`, message: msg() }); steps.push(last); }
+  }
+  return { r0, steps, key, last, sel: idsInR(last).find(id => id.startsWith('encpick:')) || '' };
+}
+// The typed options /instance had before build V, as its steps take them.
+function instanceWalkArgs(options = {}) {
+  const { as, campaign, part, started, played, _sub, ...typed } = options;
+  return { options: typed, kind: as === 'legacy' ? 'legacy' : 'encounter', campaign: campaign || null, part: part ?? 'new', since: started ?? null, played: played ?? null };
+}
+// /run time end through its end card (build V): the card; the summary form
+// when one is given; then Confirm. `over` is the /run time end fire.
+async function endViaCard(over, { summary } = {}) {
+  const at = { channel: over.channel || chan, userId: over.userId || 'U1' };
+  const msg = () => ({ id: nextId(), content: 'x', components: [] });
+  const card = await fire(over);
+  const okId = idsInR(card).find(id => /^rend:ok:/.test(id));
+  const all = [card];
+  if (!okId) return { card, done: card, all, said: saidInR(card) };
+  const [, , n, m] = okId.split(':');
+  if (summary !== undefined) {
+    all.push(await fire({ ...at, isButton: true, customId: `rend:sum:${n}:${m}`, message: msg() }));
+    all.push(await fire({ ...at, isModal: true, fromMessage: true, customId: `rendf:sum:${n}:${m}`, fields: { summary }, message: msg() }));
+  }
+  const done = await fire({ ...at, isButton: true, customId: okId, message: msg() });
+  all.push(done);
+  return { card, done, all, said: all.map(saidInR).join('\n') };
+}
 
 // ── the probes ──────────────────────────────────────────────────────────
 (async () => {
@@ -434,6 +493,7 @@ async function fire(over) {
   const src = fs.readFileSync('index.js', 'utf8');
   const declared = [...src.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].map(m => m[1]);
   const dbHandle = findDb();
+  walkDb = dbHandle;
   ok('the database exists after load', !!dbHandle);
   if (dbHandle) {
     const live = new Set(dbHandle.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name));
@@ -705,7 +765,7 @@ async function fire(over) {
       ['char weaponemoji custom', await acAny('char', { _sub: 'weaponemoji', _focused: 'custom', _focusedValue: '' }), (c) => Array.isArray(c)],
       ['char tag custom emoji', await acAny('char', { _group: 'tag', _sub: 'custom', _focused: 'emoji', _focusedValue: '' }), (c) => c.some(x => x.value === '⚔️')],
       ['activity set value (roll)', await acAny('activity', { _sub: 'set', name: 'Probe', scene: 'start', field: 'roll', _focused: 'value', _focusedValue: '' }), (c) => c.some(x => x.value === 'str|dex|wis')],
-      ['instance preset save npcs', await acAny('instance', { _group: 'preset', _sub: 'save', _focused: 'npcs', _focusedValue: 'Gob' }), (c) => Array.isArray(c)],
+      ['scene save npcs', await acAny('scene', { _sub: 'save', _focused: 'npcs', _focusedValue: 'Gob' }), (c) => Array.isArray(c)],
       ['gm search name', await acAny('gm', { _sub: 'search', _focused: 'name', _focusedValue: '' }), (c) => c.length > 0],
       ['spell prepare add', await acAny('spell', { _sub: 'prepare', _focused: 'add', _focusedValue: 'Fire' }), (c) => c.some(x => x.value === 'Fire')],
     ];
@@ -784,8 +844,11 @@ async function fire(over) {
     // The auto-pilot's taste for moves (build P) is off for every walk but
     // the ones that probe it: each walk's dice are scripted for plain blows.
     dbHandle.prepare("UPDATE guild_config SET npc_special=0 WHERE guild_id='G1'").run();
-    const openEncounter = async (label, options, users) => {
-      const r0 = await press(`${label} (picker)`, { commandName: 'instance', options: { _sub: 'start', ...options } });
+    const openEncounter = async (label, options, users, extra = {}) => {
+      // Build V: /instance asks, step by step; the roster comes last.
+      const w = await walkInstance({ options, ...extra });
+      for (const [i, st] of w.steps.entries()) if (!st.replies.length) broken.push(`${label} (step ${i}): SILENT`);
+      const r0 = w.last;
       const rows = r0.replies[0]?.components || [];
       const menu = rows[0]?._d?.components?.[0]?._d || {};
       const sel = menu.customId || '';
@@ -799,7 +862,7 @@ async function fire(over) {
       return { room: threads.length > n ? threads[threads.length - 1] : null, r: r2 };
     };
     dbHandle.prepare(`INSERT OR REPLACE INTO library_monsters (guild_id, name, hp, ac, attack, damage, str, dex, con, int, wis, cha) VALUES ('G1','Goblin',7,13,4,'1d6',8,14,10,10,8,8)`).run();
-    await press('preset save',   { commandName: 'instance', options: { _group: 'preset', _sub: 'save', name: 'Ridge bandits', merits: 3, npcs: 'Goblin x2' } });
+    await press('scene save',   { commandName: 'scene', options: { _sub: 'save', name: 'Ridge bandits', merits: 3, npcs: 'Goblin x2' } });
     const { room: roomP } = await openEncounter('start from preset', { name: 'Bandits again', preset: 'Ridge bandits' }, ['U2']);
     const goblins = dbHandle.prepare("SELECT COUNT(*) AS n FROM npcs WHERE guild_id='G1' AND name LIKE 'Goblin %' AND is_temp=1").get()?.n || 0;
     ok('a preset summons its monsters as temps', goblins === 2, `got ${goblins}`);
@@ -815,7 +878,7 @@ async function fire(over) {
     ok('one pointer line lands where the command was run', sent.some(x => x.channel === 'C1' && /is open/.test(x.content) && x.content.includes(`<#${roomP?.id}>`)));
     const before = dbHandle.prepare("SELECT merits FROM characters WHERE guild_id='G1' AND user_id='U2'").get()?.merits ?? 0;
     await press('run time start (the preset run)', { commandName: 'run', options: { _group: 'time', _sub: 'start' }, channel: roomP });
-    await press('run time end (pays 3)', { commandName: 'run', options: { _group: 'time', _sub: 'end', summary: 'They scattered.' }, channel: roomP });
+    await endViaCard({ commandName: 'run', options: { _group: 'time', _sub: 'end' }, channel: roomP }, { summary: 'They scattered.' });
     const paid = dbHandle.prepare("SELECT merits FROM characters WHERE guild_id='G1' AND user_id='U2'").get()?.merits ?? 0;
     ok('completion pays the preset merits', paid - before === 3, `delta ${paid - before}`);
     await press('qreopen press (5-min undo)', { isButton: true, customId: `qreopen:${enc2.number}`, message: { id: 'M6', content: '', components: [], edit: async () => {} } });
@@ -835,7 +898,7 @@ async function fire(over) {
     ok('a named feedback room opens the modal directly', /"modal":"fbm:general:0"/.test(JSON.stringify(fb1.replies)));
     await press('feedback send room:nope → refusal',   { commandName: 'feedback', options: { _sub: 'send', room: 'nope' } });
     await press('campaign create',   { commandName: 'campaign', options: { _sub: 'create', name: 'The Probe War', description: 'A test arc' } });
-    const { room: roomW } = await openEncounter('encounter start', { name: 'Bandits on the ridge', merits: 2, campaign: 'The Probe War' }, ['U2']);
+    const { room: roomW } = await openEncounter('encounter start', { name: 'Bandits on the ridge', merits: 2 }, ['U2']);
     const enc = dbHandle.prepare("SELECT number FROM quests WHERE guild_id='G1' AND kind='encounter' ORDER BY number DESC LIMIT 1").get();
     ok('an encounter row exists after start', !!enc);
     if (enc) {
@@ -870,7 +933,7 @@ async function fire(over) {
       const r2 = await press('approve U2 elsewhere while 901 winds down', { commandName: 'quest', options: { _group: 'party', _sub: 'approve', number: 902, user: 'U2' } });
       ok('a winding-down seat does not block another quest', !/Seat them anyway/.test(JSON.stringify(r2.replies)));
       await press('run time start (the ridge)', { commandName: 'run', options: { _group: 'time', _sub: 'start' }, channel: roomW });
-      await press('run time end',             { commandName: 'run', options: { _group: 'time', _sub: 'end', summary: 'They fled.' }, channel: roomW });
+      await endViaCard({ commandName: 'run', options: { _group: 'time', _sub: 'end' }, channel: roomW }, { summary: 'They fled.' });
       const after = dbHandle.prepare("SELECT status FROM quests WHERE guild_id='G1' AND number=?").get(enc.number);
       ok('ending an encounter completes it', after?.status === 'completed', `status ${after?.status}`);
     }
@@ -967,7 +1030,7 @@ async function fire(over) {
   if (dbHandle && registered.length) {
     // /gm scroll opens its writing window before any await (a deferred
     // interaction cannot show a modal), so its gate is on the submit — probed below.
-    const OPEN_ON_PURPOSE = new Set(['/run time list', '/run time show', '/instance preset list', '/session show', '/session turn', '/campaign show', '/campaign list', '/npc sheet', '/gm scroll']);
+    const OPEN_ON_PURPOSE = new Set(['/run time list', '/run time show', '/scene list', '/session show', '/session turn', '/campaign show', '/campaign list', '/npc sheet', '/gm scroll']);
     const byName = new Map();
     for (const body of registered) for (const c of body) byName.set(c.name, c);
     const plain = 'U7';
@@ -1534,7 +1597,7 @@ async function fire(over) {
     const rpRows = dbHandle.prepare("SELECT text FROM quest_events WHERE guild_id='G1' AND number=910 AND kind='rp'").all().map(r => r.text);
     ok('the words from a target strike go into the running quest\'s chronicle as story',
       rpRows.some(t => /topples the idol/.test(t) && /“Down you go”/.test(t)), rpRows.join(' | ').slice(0, 160) || 'no rp rows');
-    const done = await fire({ commandName: 'run', options: { _group: 'time', _sub: 'end', name: '910', summary: 'They toppled the idol and went home.' }, userId: 'U1' });
+    const done = (await endViaCard({ commandName: 'run', options: { _group: 'time', _sub: 'end', name: '910' }, userId: 'U1' }, { summary: 'They toppled the idol and went home.' })).done;
     const storyAtt = done.replies.flatMap(x => x.files || []).find(f => /story\.pdf$/.test(f?.b?.name || ''));
     const storyBuf = storyAtt?.a;
     let woven = null; try { woven = JSON.parse(storyBuf.slice(storyBuf.indexOf('DDICESCROLLv1') + 13).toString('utf8')); } catch {}
@@ -2258,32 +2321,39 @@ async function fire(over) {
     const mkIn = (ch, text, uid = 'U2') => ({ id: nextId(), content: text, author: { id: uid, bot: false, username: `user${uid}` }, guild, channel: ch, channelId: ch.id, member: { id: uid, displayName: `Hero${uid}`, roles: { cache: new Map() }, permissions: { has: () => true } }, attachments: { size: 0, first: () => null }, client,
       reply: async (p) => { replies.push(norm(p)); return { id: nextId() }; } });
     const openInst = async (options, users = ['U2']) => {
-      const r0 = await fire({ commandName: 'instance', options: { _sub: 'start', ...options }, userId: 'U1', channel: chanH });
+      // Build V: /instance asks, step by step; the roster comes last.
+      const w = await walkInstance({ ...instanceWalkArgs(options), userId: 'U1', channel: chanH });
+      const r0 = w.last;
       const menu = (r0.replies[0]?.components || [])[0]?._d?.components?.[0]?._d || {};
       const key = String(menu.customId || '').split(':')[1];
-      if (!key) return { r0, room: null, row: null };
+      if (!key) return { r0, room: null, row: null, w };
       await fire({ isSelect: true, customId: menu.customId, values: users, message: { id: nextId(), content: 'x', components: [] }, userId: 'U1', channel: chanH });
       await fire({ isButton: true, customId: `encgo:${key}`, message: { id: nextId(), content: 'x', components: [] }, userId: 'U1', channel: chanH });
-      const held = dbHandle.prepare("SELECT number FROM quests WHERE guild_id='G1' AND kind='encounter' ORDER BY number DESC LIMIT 1").get();
+      // Numbers fill gaps, so the run is found by its name.
+      const byName = () => dbHandle.prepare("SELECT * FROM quests WHERE guild_id='G1' AND name=? ORDER BY created_at DESC, number DESC LIMIT 1").get(options.name);
+      const held = byName();
       // An instance opens held (build U): this walk's runs are played, so each starts.
       if (held) await fire({ commandName: 'run', options: { _group: 'time', _sub: 'start', name: String(held.number) }, userId: 'U1', channel: chanH });
-      const row = dbHandle.prepare("SELECT * FROM quests WHERE guild_id='G1' AND kind='encounter' ORDER BY number DESC LIMIT 1").get();
+      const row = byName();
       // The room is the run's own thread \u2014 a campaign card may open a thread of its own on the way.
-      return { r0, room: row?.run_thread_id ? channelsById.get(row.run_thread_id) || null : null, row };
+      return { r0, room: row?.run_thread_id ? channelsById.get(row.run_thread_id) || null : null, row, w };
     };
 
-    // 1 · /instance start: a chapter needs a campaign and numbers itself; a legacy run pays only what is set
-    const chNo = await fire({ commandName: 'instance', options: { _sub: 'start', name: 'Lost Part', as: 'chapter' }, userId: 'U1', channel: chanH });
+    // 1 · /instance asks what it is; a campaign's chapters number themselves; a legacy run pays only what is set
+    const chNo = await fire({ commandName: 'instance', options: { name: 'Lost Part' }, userId: 'U1', channel: chanH });
+    const chNoIds = idsOf(chNo.replies[0]);
+    const chNoKey = (chNoIds.find(id => id.startsWith('ins:')) || '').split(':')[1];
+    if (chNoKey) await fire({ isButton: true, customId: `encno:${chNoKey}`, message: { id: nextId(), content: 'x', components: [] }, userId: 'U1', channel: chanH });
     const c1 = await openInst({ name: 'The Ford Holds', as: 'chapter', campaign: 'The Probe War' });
     const c2 = await openInst({ name: 'The Bridge Falls', as: 'chapter', campaign: 'The Probe War' });
     const card1 = c1.room ? sent.filter(x => x.channel === c1.room.id).map(x => x.content).join('\n') : '';
-    ok('/instance as:chapter needs a campaign, then numbers its parts and wears the book in its room',
-      /belongs to a campaign/.test(saidOf(chNo)) && c1.row?.instance_kind === 'chapter' && c1.row?.part === 1 && c2.row?.part === 2
+    ok('/instance asks what it is before anything else; a campaign\'s chapters number themselves and wear the book in their room',
+      /What is it\?/.test(saidOf(chNo)) && chNoIds.some(id => id.endsWith(':kind:encounter')) && chNoIds.some(id => id.endsWith(':kind:legacy')) && c1.row?.instance_kind === 'chapter' && c1.row?.part === 1 && c2.row?.part === 2
         && /^📖 /.test(c1.room?.name || '') && /Part 1 of \*\*The Probe War\*\*/.test(card1) && /a chapter begins/.test(card1),
       `${saidOf(chNo).slice(0, 50)} · ${c1.row?.instance_kind} p${c1.row?.part}/${c2.row?.part} · ${c1.room?.name} · ${card1.replace(/\s+/g, ' ').slice(0, 160)}`);
     // Two drafts at once: each is numbered as it opens, not as it is drafted.
-    const dA = await fire({ commandName: 'instance', options: { _sub: 'start', name: 'Race A', as: 'chapter', campaign: 'The Probe War' }, userId: 'U1', channel: chanH });
-    const dB = await fire({ commandName: 'instance', options: { _sub: 'start', name: 'Race B', as: 'chapter', campaign: 'The Probe War' }, userId: 'U1', channel: chanH });
+    const dA = (await walkInstance({ options: { name: 'Race A' }, campaign: 'The Probe War', part: 'new', userId: 'U1', channel: chanH })).last;
+    const dB = (await walkInstance({ options: { name: 'Race B' }, campaign: 'The Probe War', part: 'new', userId: 'U1', channel: chanH })).last;
     const keyOf = (r) => String(((r.replies[0]?.components || [])[0]?._d?.components?.[0]?._d || {}).customId || '').split(':')[1];
     for (const r of [dA, dB]) {
       const k = keyOf(r);
@@ -2292,16 +2362,16 @@ async function fire(over) {
       await fire({ isButton: true, customId: `encgo:${k}`, message: { id: nextId(), content: 'x', components: [] }, userId: 'U1', channel: chanH });
     }
     const parts = dbHandle.prepare("SELECT name, part FROM quests WHERE guild_id='G1' AND name IN ('Race A','Race B') ORDER BY number").all();
-    const dAgain = await fire({ commandName: 'instance', options: { _sub: 'start', name: 'Race C', as: 'chapter', campaign: 'The Probe War', part: 1 }, userId: 'U1', channel: chanH });
+    const dAgain = (await walkInstance({ options: { name: 'Race C' }, campaign: 'The Probe War', part: 1, userId: 'U1', channel: chanH })).last;
     ok('two chapter drafts at once are numbered as they open; asking for a part already given says it is another session of it',
       parts.length === 2 && parts[0].part === 3 && parts[1].part === 4 && /Part 1 \(again/.test(saidOf(dAgain)),
       `${JSON.stringify(parts)} · ${saidOf(dAgain).slice(0, 100)}`);
     for (const r of parts) dbHandle.prepare("UPDATE quests SET status='completed' WHERE guild_id='G1' AND name=?").run(r.name);
     const lg = await openInst({ name: 'The Drowned Bell', as: 'legacy', started: '12/09' }, ['U2', PLAIN]);
     const cardL = lg.room ? sent.filter(x => x.channel === lg.room.id).map(x => x.content).join('\n') : '';
-    ok('/instance as:legacy pays nothing unless the GM sets merits, keeps when it began, and says so',
+    ok('/instance\'s older quest pays nothing unless the GM sets merits, keeps when it began, and says so; standalone, it says that too',
       lg.row?.instance_kind === 'legacy' && lg.row?.merit_reward === 0 && lg.row?.legacy_since === '12/09' && /^🗝️ /.test(lg.room?.name || '')
-        && /Picked up from before the bot · begun 12\/09/.test(cardL) && /no merits unless you set them/.test(saidOf(lg.r0)),
+        && /Standalone · picked up from before the bot · begun 12\/09/.test(cardL) && /rewards settled at the end/.test(saidOf(lg.r0)) && /Rewards are settled at the end/.test(cardL),
       `${lg.row?.instance_kind} merits ${lg.row?.merit_reward} since ${lg.row?.legacy_since} · ${lg.room?.name} · ${saidOf(lg.r0).slice(0, 120)}`);
     const listH = await fire({ commandName: 'run', options: { _group: 'time', _sub: 'list' }, userId: 'U1', channel: chanH });
     ok('/run time list shows every run going with its mark and its clock', /📖 \*\*/.test(saidOf(listH)) && /🗝️ \*\*/.test(saidOf(listH)) && /Part 2 of/.test(saidOf(listH)) && /running, \*\*\d+h \d\dm\*\*/.test(saidOf(listH)), saidOf(listH).slice(0, 200));
@@ -2338,9 +2408,9 @@ async function fire(over) {
     dbHandle.prepare("INSERT OR REPLACE INTO quests (guild_id, number, name, status, kind, created_at, run_channel_id, gm_id) VALUES ('G1', 951, 'Long Road', 'active', 'quest', ?, 'CH8', 'U1')").run(Date.now());
     dbHandle.prepare("INSERT OR REPLACE INTO quest_members (guild_id, number, user_id, state) VALUES ('G1', 951, 'U2', 'party')").run();
     dbHandle.prepare("INSERT OR REPLACE INTO quests (guild_id, number, name, status, kind, created_at) VALUES ('G1', 952, 'Not Begun', 'open', 'quest', ?)").run(Date.now());
-    const adopt = await fire({ commandName: 'instance', options: { _sub: 'start', quest: 951, record: true }, userId: 'U1', channel: chanH });
+    const adopt = await fire({ commandName: 'instance', options: { quest: 951, record: true }, userId: 'U1', channel: chanH });
     const room951 = qrow(951)?.run_thread_id ? channelsById.get(qrow(951).run_thread_id) : null;
-    const adoptNo = await fire({ commandName: 'instance', options: { _sub: 'start', quest: 952 }, userId: 'U1', channel: chanH });
+    const adoptNo = await fire({ commandName: 'instance', options: { quest: 952 }, userId: 'U1', channel: chanH });
     ok('/instance start quest: gives a running board quest its room and turns recording on; one not running is refused',
       !!room951 && qrow(951)?.run_thread_id === room951.id && qrow(951)?.record_all === 1 && /now has its room/.test(saidOf(adopt)) && /Everything said in its thread is now recorded/.test(saidOf(adopt))
         && /is not running/.test(saidOf(adoptNo)),
@@ -2363,12 +2433,12 @@ async function fire(over) {
       JSON.stringify(rec951));
     dbHandle.prepare("INSERT OR REPLACE INTO quests (guild_id, number, name, status, kind, created_at, run_channel_id, gm_id) VALUES ('G1', 953, 'Shared Road', 'active', 'quest', ?, 'CH8', 'U1')").run(Date.now());
     dbHandle.prepare("UPDATE guild_config SET quest_instance_forum=NULL WHERE guild_id='G1'").run();
-    const recNo = await fire({ commandName: 'instance', options: { _sub: 'start', quest: 953, record: true }, userId: 'U1', channel: chanH });
+    const recNo = await fire({ commandName: 'instance', options: { quest: 953, record: true }, userId: 'U1', channel: chanH });
     dbHandle.prepare("UPDATE guild_config SET quest_instance_forum='FORUM1' WHERE guild_id='G1'").run();
     for (const fn of listeners.messageCreate || []) await fn(mkIn(chanH, 'A bystander says hello.', 'U9'));
     ok('a run with no thread of its own is not recorded \u2014 a shared channel would record bystanders',
       qrow(953)?.record_all !== 1 && /recording needs the run\u2019s own thread/.test(saidOf(recNo)) && !evs(953, 'talk').length, `${saidOf(recNo).slice(0, 140)} · rec ${qrow(953)?.record_all}`);
-    const recOff = await fire({ commandName: 'instance', options: { _sub: 'start', quest: 951, record: false }, userId: 'U1', channel: chanH });
+    const recOff = await fire({ commandName: 'instance', options: { quest: 951, record: false }, userId: 'U1', channel: chanH });
     if (room951) for (const fn of listeners.messageCreate || []) await fn(mkIn(room951, 'Off the record now.'));
     await settle();
     ok('record:false turns it off again, and the room is told', qrow(951)?.record_all === 0 && !evs(951, 'talk').some(t => /Off the record/.test(t)) && sent.some(x => x.channel === room951?.id && /no longer recorded/.test(x.content)), saidOf(recOff).slice(0, 80));
@@ -2511,28 +2581,36 @@ async function fire(over) {
         `${JSON.stringify(evs(c1.row.number, 'roll'))} · ${JSON.stringify(lineT?.content)}`);
     }
 
-    // 11 · /run time end with no summary offers one drafted from the log: use, edit, or none
+    // 11 · /run time end brings up the end card (build V): the summary drafted from the log rides on it,
+    // 📜 Summary opens it prefilled, a GM's Confirm ends the run with it; nothing to tell, no summary
+    const msgH = () => ({ id: nextId(), content: '', components: [] });
+    const nL = lg.row?.number;
     const endL = await fire({ commandName: 'run', options: { _group: 'time', _sub: 'end', name: 'The Drowned Bell' }, userId: 'U1', channel: chanH });
     const endIds = idsOf(endL.replies[0]);
-    const keyL = (endIds.find(id => id.startsWith('sessend:edit:')) || '').split(':')[2];
-    const editL = keyL ? await fire({ isButton: true, customId: `sessend:edit:${keyL}`, message: { id: nextId(), content: '', components: [] }, userId: 'U1', channel: chanH }) : { replies: [] };
-    const doneL = keyL ? await fire({ isModal: true, customId: `sessendform:${keyL}`, fields: { summary: 'The bell rang once, and was still.' }, userId: 'U1', channel: chanH }) : { replies: [] };
-    ok('/run time end with no summary drafts one from the log \u2014 the beats, not the seating \u2014 and Edit opens it prefilled; the save completes the run',
-      /drafted from the log/.test(saidOf(endL)) && /They found the bell/.test(saidOf(endL)) && !/is seated/.test(saidOf(endL)) && ['sessend:use:', 'sessend:edit:', 'sessend:none:'].every(p => endIds.some(id => id.startsWith(p)))
-        && modalOf(editL) === `sessendform:${keyL}` && /They found the bell/.test(modalFieldsOf(editL).summary || '') && qrow(lg.row?.number)?.status === 'completed' && /complete/.test(saidOf(doneL)),
-      `${saidOf(endL).replace(/\s+/g, ' ').slice(0, 160)} · ${modalOf(editL)} · ${qrow(lg.row?.number)?.status}`);
+    const editL = await fire({ isButton: true, customId: `rend:sum:${nL}:e`, message: msgH(), userId: 'U1', channel: chanH });
+    const formL = await fire({ isModal: true, fromMessage: true, customId: `rendf:sum:${nL}:e`, fields: { summary: 'The bell rang once, and was still.' }, message: msgH(), userId: 'U1', channel: chanH });
+    const midL = qrow(nL)?.status;
+    const doneL = await fire({ isButton: true, customId: `rend:ok:${nL}:e`, message: msgH(), userId: 'U1', channel: chanH });
+    ok('/run time end brings up the end card: a summary drafted from the log \u2014 the beats, not the seating \u2014 that 📜 Summary opens prefilled; nothing ends until Confirm, which completes the run',
+      /drafted from the log/.test(saidOf(endL)) && /They found the bell/.test(saidOf(endL)) && !/is seated/.test(saidOf(endL))
+        && [`rend:ok:${nL}:e`, `rend:rw:${nL}:e`, `rend:sum:${nL}:e`, `rend:no:${nL}:e`, `rend:who:${nL}:e`].every(id => endIds.includes(id))
+        && modalOf(editL) === `rendf:sum:${nL}:e` && /They found the bell/.test(modalFieldsOf(editL).summary || '') && /The bell rang once/.test(saidOf(formL))
+        && midL === 'active' && qrow(nL)?.status === 'completed' && /complete/.test(saidOf(doneL)),
+      `${saidOf(endL).replace(/\s+/g, ' ').slice(0, 160)} · ${endIds} · ${modalOf(editL)} · ${midL}/${qrow(nL)?.status}`);
+    const n2 = c2.row?.number;
     const endC2 = await fire({ commandName: 'run', options: { _group: 'time', _sub: 'end', name: 'The Bridge Falls' }, userId: 'U1', channel: chanH });
-    const useKey = (idsOf(endC2.replies[0]).find(id => id.startsWith('sessend:use:')) || '');
-    const plainUse = useKey ? await fire({ isButton: true, customId: useKey, message: { id: nextId(), content: '', components: [] }, userId: PLAIN, member: plainM, channel: chanH }) : { replies: [] };
-    // Nothing logged on that one but its start: it simply ends.
-    ok('a run with nothing to tell simply completes, no draft offered', !useKey ? qrow(c2.row?.number)?.status === 'completed' : /another GM/.test(saidOf(plainUse)), `${saidOf(endC2).slice(0, 80)} · ${useKey}`);
+    const plainUse = await fire({ isButton: true, customId: `rend:ok:${n2}:e`, message: msgH(), userId: PLAIN, member: plainM, channel: chanH });
+    const okC2 = await fire({ isButton: true, customId: `rend:ok:${n2}:e`, message: msgH(), userId: 'U1', channel: chanH });
+    ok('a run with nothing to tell offers no summary; only a GM settles it',
+      /No summary/.test(saidOf(endC2)) && /Only a GM settles/.test(saidOf(plainUse)) && qrow(n2)?.status === 'completed' && /complete/.test(saidOf(okC2)),
+      `${saidOf(endC2).replace(/\s+/g, ' ').slice(0, 160)} · ${saidOf(plainUse).slice(0, 60)} · ${qrow(n2)?.status}`);
+    const n1 = c1.row?.number;
     const endC1 = await fire({ commandName: 'run', options: { _group: 'time', _sub: 'end', name: 'The Ford Holds' }, userId: 'U1', channel: chanH });
-    const useC1 = idsOf(endC1.replies[0]).find(id => id.startsWith('sessend:use:'));
-    const usedC1 = useC1 ? await fire({ isButton: true, customId: useC1, message: { id: nextId(), content: '', components: [] }, userId: 'U1', channel: chanH }) : { replies: [] };
-    const again = useC1 ? await fire({ isButton: true, customId: useC1, message: { id: nextId(), content: '', components: [] }, userId: 'U1', channel: chanH }) : { replies: [] };
-    ok('Use this completes the run with the draft as its tale; the draft is spent after',
-      !!useC1 && qrow(c1.row?.number)?.status === 'completed' && /complete/.test(saidOf(usedC1)) && /draft has gone/.test(saidOf(again)),
-      `${useC1} · ${qrow(c1.row?.number)?.status} · ${saidOf(again).slice(0, 60)}`);
+    const usedC1 = await fire({ isButton: true, customId: `rend:ok:${n1}:e`, message: msgH(), userId: 'U1', channel: chanH });
+    const again = await fire({ isButton: true, customId: `rend:ok:${n1}:e`, message: msgH(), userId: 'U1', channel: chanH });
+    ok('Confirm completes the run with the drafted tale left as it was; a second press finds it ended',
+      /drafted from the log/.test(saidOf(endC1)) && qrow(n1)?.status === 'completed' && /complete/.test(saidOf(usedC1)) && /has already ended/.test(saidOf(again)),
+      `${qrow(n1)?.status} · ${saidOf(again).slice(0, 60)}`);
 
     guild.members.fetch = realFetchH; delete guild.members.search;
     const threwH = loggedH.filter(l => /ReferenceError|TypeError|is not a function|Cannot read|is not defined|SqliteError|no such column/.test(l));
@@ -2563,19 +2641,21 @@ async function fire(over) {
       reply: async (p) => { replies.push(norm(p)); return { id: nextId() }; } });
     const typed = async (ch, text, uid, g = guild) => { replies.length = 0; for (const fn of listeners.messageCreate || []) await fn(mkIn(ch, text, uid, g)); await settle(); return replies.map(x => JSON.stringify(x)).join(' '); };
     const openInstI = async (options, users = ['U2']) => {
-      const r0 = await fire({ commandName: 'instance', options: { _sub: 'start', ...options }, userId: 'U1', channel: chanI });
+      // Build V: /instance asks, step by step; the roster comes last.
+      const w = await walkInstance({ ...instanceWalkArgs(options), userId: 'U1', channel: chanI });
+      const r0 = w.last;
       const menu = (r0.replies[0]?.components || [])[0]?._d?.components?.[0]?._d || {};
       const key = String(menu.customId || '').split(':')[1];
       if (!key) return { r0, row: null };
       await fire({ isSelect: true, customId: menu.customId, values: users, message: { id: nextId(), content: 'x', components: [] }, userId: 'U1', channel: chanI });
       await fire({ isButton: true, customId: `encgo:${key}`, message: { id: nextId(), content: 'x', components: [] }, userId: 'U1', channel: chanI });
-      return { r0, row: dbHandle.prepare("SELECT * FROM quests WHERE guild_id='G1' AND kind='encounter' ORDER BY number DESC LIMIT 1").get() };
+      return { r0, row: dbHandle.prepare("SELECT * FROM quests WHERE guild_id='G1' AND name=? ORDER BY created_at DESC, number DESC LIMIT 1").get(options.name) };
     };
 
     // 1 · played: banks an older quest's time; part: makes an instance a chapter
     const lgP = await openInstI({ name: 'The Long Siege', as: 'legacy', played: '2h30m' });
-    const lgBad = await fire({ commandName: 'instance', options: { _sub: 'start', name: 'Bad Clock', as: 'legacy', played: 'soon' }, userId: 'U1', channel: chanI });
-    ok('/instance as:legacy played: banks the time already played into the run\'s clock and says so; a time that does not read is refused',
+    const lgBad = (await walkInstance({ ...instanceWalkArgs({ name: 'Bad Clock', as: 'legacy', played: 'soon' }), userId: 'U1', channel: chanI })).last;
+    ok('/instance\'s older quest banks the time already played into the run\'s clock and says so; a time that does not read is refused',
       lgP.row?.played_ms === 9000000 && Number(lgP.row?.elapsed_ms) >= 9000000 && /2h 30m played already/.test(saidOf(lgP.r0)) && /reads like/.test(saidOf(lgBad)),
       `${lgP.row?.played_ms} · ${lgP.row?.elapsed_ms} · ${saidOf(lgP.r0).slice(0, 120)} · ${saidOf(lgBad).slice(0, 80)}`);
     const sp1 = await openInstI({ name: 'Side Path' });
@@ -2586,10 +2666,10 @@ async function fire(over) {
     const addBoard = await fire({ commandName: 'campaign', options: { _sub: 'add', campaign: 'The Probe War', quest: 950, part: 2 }, userId: 'U1', channel: chanI });
     const remP = await fire({ commandName: 'campaign', options: { _sub: 'remove', quest: sp1.row?.number }, userId: 'U1', channel: chanI });
     const afterRem = qrow(sp1.row?.number);
-    ok('/campaign add part: makes an instance a numbered chapter, says when the part is already there, refuses a board quest; unlinked, a chapter is an encounter again',
+    ok('/campaign add part: makes an instance a numbered chapter, says when the part is already there, refuses a board quest; unlinked, a chapter stands alone again',
       asChapter?.instance_kind === 'chapter' && asChapter?.part === 7 && !!asChapter?.campaign_id && /Part 7 of/.test(saidOf(addP))
         && /already there/.test(saidOf(addP2)) && /is for runs opened with/.test(saidOf(addBoard)) && qrow(950)?.instance_kind !== 'chapter'
-        && afterRem?.instance_kind === 'encounter' && afterRem?.part == null && !afterRem?.campaign_id && /an encounter again/.test(saidOf(remP)),
+        && afterRem?.instance_kind === 'encounter' && afterRem?.part == null && !afterRem?.campaign_id && /stands alone again/.test(saidOf(remP)),
       `${asChapter?.instance_kind}/${asChapter?.part} · ${saidOf(addP2).slice(0, 80)} · ${saidOf(addBoard).slice(0, 60)} · ${afterRem?.instance_kind}/${afterRem?.part} · ${saidOf(remP).slice(0, 60)}`);
 
     // 2 · advantage on several dice: the set twice, the better total kept; /rp dice spend a mark
@@ -2604,7 +2684,7 @@ async function fire(over) {
       `${ra.slice(0, 160)} · ${JSON.stringify(lineDice?.content)} · mark ${markLeft}`);
 
     // 3 · the talk, corrected and raw: an edit corrects, a deletion marks
-    await fire({ commandName: 'instance', options: { _sub: 'start', quest: 951, record: true }, userId: 'U1', channel: chanI });
+    await fire({ commandName: 'instance', options: { quest: 951, record: true }, userId: 'U1', channel: chanI });
     const room951 = qrow(951)?.run_thread_id ? channelsById.get(qrow(951).run_thread_id) : null;
     const t1 = mkIn(room951 || chanI, 'We ride at dawn.'), t2 = mkIn(room951 || chanI, 'Nobody saw that.'), t3 = mkIn(room951 || chanI, 'Hold the line.');
     for (const m of [t1, t2, t3]) for (const fn of listeners.messageCreate || []) await fn(m);
@@ -2634,7 +2714,7 @@ async function fire(over) {
         && /Running now/.test(headerA) && /The Long Siege — 2h 3\dm/.test(headerA) && /\d+ runs? · \d+h \d\dm\*\* in all/.test(headerA),
       `${JSON.stringify(cfgA)} · ${archThreads.map(t => t.name).join(',')} · filed ${filedN} · ${headerA.replace(/\s+/g, ' ').slice(0, 260)} · ${saidOf(setA).slice(0, 80)}`);
     before = sent.length;
-    const end951 = await fire({ commandName: 'run', options: { _group: 'time', _sub: 'end', name: 'Long Road', summary: 'They reached the city walls.' }, userId: 'U1', channel: chanI });
+    const end951 = (await endViaCard({ commandName: 'run', options: { _group: 'time', _sub: 'end', name: 'Long Road' }, userId: 'U1', channel: chanI }, { summary: 'They reached the city walls.' })).done;
     for (let i = 0; i < 4; i++) await settle();
     // The run's home is its own thread, so the story posts there, review button and all \u2014 the talk inside it (build R).
     const pubPost = sent.slice(before).filter(x => x.channel === room951?.id).map(x => x.msg).find(m => (m.files || []).length);
@@ -5476,7 +5556,7 @@ async function fire(over) {
     const wdLast = wdMsgs[wdMsgs.length - 1];
     const iH1 = wdText.indexOf('\u{1F4FB} **Hour 1**'), iH2 = wdText.indexOf('\u{1F4FB} **Hour 2** — _quiet, nothing logged._'), iH3 = wdText.indexOf('\u{1F4FB} **Hour 3** (so far)');
     ok('/run time winddown answers the GM, then posts in the run’s room for all: the run hour by hour in order — a quiet hour said, the last one so far, the clock’s lines and table talk left out — then the story so far and 📝 Review this run',
-      /is winding down/.test(saidOf(wd)) && wd.replies[0]?.ephemeral === true
+      /is winding down/.test(saidOf(wd)) && wd.i.deferred === true && idsOf(wd.replies[0]).includes('rend:ok:977:w')
         && /is winding down\. The story is told/.test(wdText) && /The run, hour by hour/.test(wdText)
         && iH1 >= 0 && iH2 > iH1 && iH3 > iH2 && wdText.indexOf('Ash: we hold the stair') > iH1 && wdText.indexOf('A rat bites Ash') < iH2 && wdText.indexOf('The cellar door gives') > iH3
         && !/Time check/.test(wdText) && !/brb tea/.test(wdText)
@@ -5918,8 +5998,11 @@ async function fire(over) {
       ok('\u2026then everything still waiting from before the month, oldest first, with its date and a link',
         /Still waiting from before November 2026/.test(moText) && new RegExp(`<@${SHEET7}>\u2019s sheet[^·\\n]* · since <t:\\d+:d> · \\[jump\\]`).test(moText.slice(moText.indexOf('Still waiting'))) && !/<@U3>\u2019s lore/.test(moText.slice(moText.indexOf('Still waiting'))),
         flat1(moText.slice(moText.indexOf('Still waiting'))).slice(0, 240));
+      // Counted against what is there already: a walk run in December finds
+      // November told once by the real clock before this one sets it back.
+      const moN = inF(fMO).filter(t => / · Monthly \u2014 November 2026$/.test(t.name)).length;
       await tickR();
-      ok('the month is told once', inF(fMO).filter(t => / · Monthly \u2014 November 2026$/.test(t.name)).length === 1, `${inF(fMO).length}`);
+      ok('the month is told once', moN >= 1 && inF(fMO).filter(t => / · Monthly \u2014 November 2026$/.test(t.name)).length === moN, `${moN} then ${inF(fMO).length}`);
       Date.now = realNowR;
 
       // 10 · /gm queue and /gm check stalled: dates and links
@@ -6407,7 +6490,9 @@ async function fire(over) {
       const evR = (n) => dbHandle.prepare("SELECT kind, text, at_ms FROM quest_events WHERE guild_id='G1' AND number=? ORDER BY id").all(n);
       const fightIn = (cid) => dbHandle.prepare("SELECT state, turn_order FROM fights WHERE guild_id='G1' AND channel_id=?").get(cid);
       const openHeld = async (options, users) => {
-        const r0 = await asGm({ commandName: 'instance', options: { _sub: 'start', ...options } });
+        // Build V: /instance asks, step by step; the roster comes last.
+        const w = await walkInstance({ ...instanceWalkArgs(options), userId: 'U1', channel: chR });
+        const r0 = w.last;
         const menu = (r0.replies[0]?.components || [])[0]?._d?.components?.[0]?._d || {};
         const key = String(menu.customId || '').split(':')[1];
         if (!key) return { r0, r2: null, row: null, room: null };
@@ -6542,7 +6627,7 @@ async function fire(over) {
       const pW = await runT('pause', {}, h.room), wW = await runT('winddown', {}, h.room);
       ok('wind-down stops the clock forward on the quarter-hour and says so; pause and a second wind-down refuse',
         rowW?.winding_down === 1 && rowW?.paused === 1 && !rowW?.started_at && Number(rowW?.elapsed_ms) === 75 * M
-          && /the clock stopped at \*\*1h 15m\*\*/.test(saidOf(w1)) && /Finish with `\/run time end`/.test(saidOf(w1))
+          && /the clock stopped at \*\*1h 15m\*\*/.test(saidOf(w1)) && /later with `\/run time end`/.test(saidOf(w1))
           && /its clock has stopped already/.test(saidOf(pW)) && /already winding down/.test(saidOf(wW)),
         `${JSON.stringify({ w: rowW?.winding_down, p: rowW?.paused, e: Number(rowW?.elapsed_ms) / M })} · ${flatR(saidOf(w1)).slice(0, 120)} · ${flatR(saidOf(pW))} · ${flatR(saidOf(wW))}`);
       n0 = sent.length;
@@ -6555,7 +6640,7 @@ async function fire(over) {
 
       // 10 · the end lands on the quarter-hour too
       dbHandle.prepare("UPDATE quests SET started_at=?, elapsed_ms=? WHERE guild_id='G1' AND number=?").run(Date.now() - 1 * M, 75 * M, N);
-      const e2 = await runT('end', { summary: 'The gate held.' }, h.room);
+      const e2 = (await endViaCard({ channel: h.room, userId: 'U1', commandName: 'run', options: { _group: 'time', _sub: 'end' } }, { summary: 'The gate held.' })).done;
       await settle();
       const rowE = qr(N);
       ok('the end lands the clock forward on the quarter-hour: 1h 16m ends at 1h 30m',
@@ -6609,6 +6694,232 @@ async function fire(over) {
     const threwR = loggedR.filter(l => /ReferenceError|TypeError|is not a function|Cannot read|is not defined|SqliteError|no such column/.test(l));
     console.error = realErrR;
     ok('nothing in the run-clock walk threw', threwR.length === 0, threwR.slice(0, 3).join('\n        '));
+  }
+
+  // ── Build V (2026-12-07): /instance asks what the run is, button by
+  // button; nothing is taken from the room; a chapter of either kind;
+  // /scene; no shared room without a forum; the end card on /run time end
+  // and on the wind-down — who is paid, the rewards, the summary, Confirm ──
+  if (dbHandle) {
+    const realErrV = console.error; const loggedV = [];
+    console.error = (...a) => { loggedV.push(a.map(x => (x && x.stack) ? x.stack.split('\n').slice(0, 2).join(' | ') : String(x)).join(' ')); };
+    const realFetchV = guild.members.fetch;
+    const forumWas = dbHandle.prepare("SELECT quest_instance_forum FROM guild_config WHERE guild_id='G1'").get()?.quest_instance_forum ?? null;
+    try {
+      const saidOf = (r) => (r?.replies || []).map(x => x.content || '').join('\n');
+      const flat = (t) => String(t || '').replace(/\s+/g, ' ');
+      const msg = () => ({ id: nextId(), content: 'x', components: [] });
+      const modalOf = (r) => (r?.replies || []).find(x => x.modal)?.modal || null;
+      const optsOf = (r, re) => { for (const x of r?.replies || []) for (const row of x.components || []) for (const c of ((row._d || row).components || [])) { const d = c._d || c; if (re.test(d.customId || '')) return d.options || []; } return []; };
+      const labelsOf = (r) => (r?.replies || []).flatMap(x => (x.components || []).flatMap(row => ((row._d || row).components || []).map(c => (c._d || c).label || '')));
+      const chV = new FakeChannel('CV1', 0, 'v-walk', guild); chV.guildId = 'G1'; channelsById.set('CV1', chV);
+      if (!channelsById.get('FORUM1')) channelsById.set('FORUM1', new FakeChannel('FORUM1', 15, 'quest-instances', guild));
+      dbHandle.prepare("UPDATE guild_config SET quest_instance_forum='FORUM1' WHERE guild_id='G1'").run();
+      const PV = '100000000000000701', PV2 = '100000000000000702', PLV = '100000000000000703';
+      const nm1 = `user${PV}`, nm2 = `user${PV2}`;
+      const plainV = { id: PLV, roles: { cache: new Map() }, permissions: { has: () => false } };
+      guild.members.fetch = async (uid) => { const mb = await realFetchV(uid); if (uid === PLV) { mb.permissions = { has: () => false }; mb.roles = { cache: new Map() }; } return mb; };
+      for (const u of [PV, PV2, PLV]) dbHandle.prepare("INSERT OR REPLACE INTO characters (guild_id, user_id, str, con, dex, wis, lck, hp_current, rerolls_current, merits) VALUES ('G1', ?, 3, 3, 3, 3, 3, 9, 0, 0)").run(u);
+      const qv = (n) => dbHandle.prepare("SELECT * FROM quests WHERE guild_id='G1' AND number=?").get(n);
+      const byName = (name) => dbHandle.prepare("SELECT * FROM quests WHERE guild_id='G1' AND name=? ORDER BY created_at DESC, number DESC LIMIT 1").get(name);
+      const meritsOf = (u) => dbHandle.prepare("SELECT merits FROM characters WHERE guild_id='G1' AND user_id=?").get(u)?.merits ?? 0;
+      const titled = (u, t) => !!dbHandle.prepare("SELECT 1 FROM subject_titles WHERE guild_id='G1' AND subject_id=? AND title=?").get(u, t);
+      const gm = (o, ch = chV) => fire({ channel: ch, userId: 'U1', ...o });
+      const runT = (sub, opts = {}, ch = chV) => gm({ commandName: 'run', options: { _group: 'time', _sub: sub, ...opts } }, ch);
+      const pressV = (id, ch = chV, as = 'U1') => fire({ channel: ch, userId: as, ...(as === PLV ? { member: plainV } : {}), isButton: true, customId: id, message: msg() });
+      const formV = (id, fields, ch = chV) => fire({ channel: ch, userId: 'U1', isModal: true, fromMessage: true, customId: id, fields, message: msg() });
+      const openV = async (args, users, at = chV) => {
+        const w = await walkInstance({ ...args, userId: 'U1', channel: at });
+        const key = w.sel.split(':')[1];
+        if (!key) return { w, row: null, room: null, open: null };
+        await fire({ channel: at, userId: 'U1', isSelect: true, customId: w.sel, values: users, message: msg() });
+        const open = await fire({ channel: at, userId: 'U1', isButton: true, customId: `encgo:${key}`, message: msg() });
+        const row = byName(args.options.name || args.options.preset);
+        return { w, row, room: row?.run_thread_id ? channelsById.get(row.run_thread_id) || null : null, open };
+      };
+      const cardIn = (room) => room ? sent.filter(x => x.channel === room.id).map(x => x.content).join('\n') : '';
+
+      // 1 · typed alone, it asks
+      const noName = await gm({ commandName: 'instance', options: {} });
+      const badScene = await gm({ commandName: 'instance', options: { name: 'X', preset: 'No Such Scene' } });
+      const plainI = await fire({ channel: chV, userId: PLV, member: plainV, commandName: 'instance', options: { name: 'X' } });
+      const ask = await gm({ commandName: 'instance', options: { name: 'Quick Look' } });
+      const askIds = idsInR(ask);
+      const askKey = (askIds.find(id => id.startsWith('ins:')) || '').split(':')[1];
+      const otherPress = askKey ? await pressV(`ins:${askKey}:kind:encounter`, chV, 'U2') : { replies: [] };
+      const cancelI = askKey ? await pressV(`encno:${askKey}`) : { replies: [] };
+      const lapsedI = askKey ? await pressV(`ins:${askKey}:alone`) : { replies: [] };
+      ok('/instance typed alone asks what the run is, privately, with Cancel; it needs a name or a scene; a player is refused; the draft is its GM’s, and a cancelled one has gone',
+        ask.replies[0]?.ephemeral === true && /What is it\?/.test(saidOf(ask)) && askIds.includes(`ins:${askKey}:kind:encounter`) && askIds.includes(`ins:${askKey}:kind:legacy`) && askIds.includes(`encno:${askKey}`)
+          && /Name it with `name:`/.test(saidOf(noName)) && /No scene called \*\*No Such Scene\*\*/.test(saidOf(badScene)) && /Only GMs open instances/.test(saidOf(plainI))
+          && /not yours/.test(saidOf(otherPress)) && /Nothing opened/.test(saidOf(cancelI)) && /draft has gone/.test(saidOf(lapsedI)),
+        [ask, noName, badScene, plainI, otherPress, cancelI, lapsedI].map(r => flat(saidOf(r)).slice(0, 50)).join(' | '));
+
+      // 1b · open with nobody: the GM is told how to seat them; the clock waits for one
+      const em = await openV({ options: { name: 'Empty Ford' } }, []);
+      const emSeatsBefore = em.row ? dbHandle.prepare("SELECT COUNT(*) AS c FROM quest_members WHERE guild_id='G1' AND number=?").get(em.row.number).c : -1;
+      const emStart = em.row ? await runT('start', {}, em.room) : { replies: [] };
+      if (em.row) await gm({ commandName: 'session', options: { _sub: 'add', user: PV } }, em.room);
+      const emStart2 = em.row ? await runT('start', {}, em.room) : { replies: [] };
+      ok('Open needs nobody ticked: the run opens empty and held, its card says nobody yet, the GM is told how to seat players; the clock waits for one, then starts',
+        !!em.row && emSeatsBefore === 0 && em.row.unstarted === 1 && /In it: nobody yet/.test(cardIn(em.room))
+          && /nobody is seated yet/.test(saidOf(em.open)) && new RegExp(`Seat players: \`/session add user:@Players\` in <#${em.room?.id}>, or from anywhere with \`name:Empty Ford\``).test(saidOf(em.open))
+          && /once someone is seated/.test(saidOf(em.open)) && /Nobody is seated/.test(saidOf(emStart)) && /begins — the clock is running/.test(saidOf(emStart2)) && qv(em.row.number)?.unstarted === 0,
+        `${emSeatsBefore} · ${flat(saidOf(em.open)).slice(0, 300)} · ${flat(saidOf(emStart)).slice(0, 80)} · ${flat(saidOf(emStart2)).slice(0, 80)}`);
+      const pk = await openV({ options: { name: 'Seated Ford' } }, [PV]);
+      ok('opened with players ticked, the GM is told how to seat the rest', /with 1 in it/.test(saidOf(pk.open)) && /Seat players: `\/session add user:@Players`/.test(saidOf(pk.open)), flat(saidOf(pk.open)).slice(0, 200));
+
+      // 2 · standalone, and said so
+      const sa = await openV({ options: { name: 'Lone Hill' } }, [PV]);
+      const saSteps = sa.w.steps.map(saidOf);
+      const cardSA = cardIn(sa.room);
+      ok('an encounter opened standalone says so from the choice on, in its room’s card and in the list; merits left blank are settled at the end',
+        /Standalone, or part of a campaign\?/.test(saSteps[1]) && /· standalone/.test(saSteps[2]) && /rewards settled at the end/.test(saSteps[2])
+          && sa.row?.instance_kind === 'encounter' && !sa.row?.campaign_id && sa.row?.part == null && Number(sa.row?.merit_reward) === 0
+          && /_Standalone\._/.test(cardSA) && /Rewards are settled at the end/.test(cardSA) && /^🎯 /.test(sa.room?.name || ''),
+        `${saSteps.map(t => flat(t).slice(0, 70)).join(' | ')} · ${JSON.stringify({ k: sa.row?.instance_kind, c: sa.row?.campaign_id, p: sa.row?.part, m: sa.row?.merit_reward })} · ${flat(cardSA).slice(0, 160)}`);
+      await runT('start', { name: String(sa.row?.number) });
+      const lsV = await runT('list');
+      ok('/run time list says a standalone run is standalone', /Lone Hill\*\* — _standalone_/.test(saidOf(lsV)), flat(saidOf(lsV)).slice(0, 300));
+
+      // 3 · a campaign: no chapters yet, straight to Part 1; then the room's campaign leads the list, offered, never assumed
+      await gm({ commandName: 'campaign', options: { _sub: 'create', name: 'Ashen Road' } });
+      const c1 = await openV({ options: { name: 'Ash One' }, campaign: 'Ashen Road' }, [PV]);
+      ok('a campaign with no chapters yet goes straight to Part 1; the chapter wears the book and says its part',
+        c1.row?.instance_kind === 'chapter' && c1.row?.part === 1 && !!c1.row?.campaign_id && !c1.w.steps.flatMap(r => idsInR(r)).some(id => /:ppick$/.test(id))
+          && /^📖 /.test(c1.room?.name || '') && /Part 1 of \*\*Ashen Road\*\*/.test(cardIn(c1.room)),
+        `${JSON.stringify({ k: c1.row?.instance_kind, p: c1.row?.part })} · ${c1.room?.name} · ${flat(cardIn(c1.room)).slice(0, 120)}`);
+      await gm({ commandName: 'campaign', options: { _sub: 'create', name: 'Bright Coast' } });
+      const loneHere = await openV({ options: { name: 'Hill Wolves' } }, [PV], c1.room);
+      const c2 = await openV({ options: { name: 'Ash Two' }, campaign: 'Ashen Road', part: 'new' }, [PV], c1.room);
+      const campOpts = optsOf(c2.w.steps[2], /:cpick$/), partOpts = optsOf(c2.w.steps[3], /:ppick$/);
+      ok('opened in a campaign run’s room, a run takes nothing from it: it stands alone unless the campaign is picked, and the room’s campaign leads the list',
+        !!loneHere.row && !loneHere.row.campaign_id && loneHere.row.part == null && !/Ashen Road/.test(saidOf(c2.w.steps[1]))
+          && campOpts[0]?.label === 'Ashen Road' && /This room/.test(campOpts[0]?.description || '') && campOpts.some(o => o.label === 'Bright Coast')
+          && partOpts[0]?.value === 'new' && /Part 2 — a new chapter/.test(partOpts[0]?.label || '') && partOpts.some(o => o.value === '1' && /Part 1 · Ash One/.test(o.label))
+          && c2.row?.part === 2 && /Part 2 of \*\*Ashen Road\*\*/.test(saidOf(c2.w.last)),
+        `${JSON.stringify(loneHere.row && { c: loneHere.row.campaign_id, p: loneHere.row.part })} · ${JSON.stringify(campOpts.map(o => [o.label, o.description]))} · ${JSON.stringify(partOpts.map(o => [o.label, o.value]))} · p${c2.row?.part}`);
+      const again = await walkInstance({ options: { name: 'Ash One Again' }, campaign: 'Ashen Road', part: 1, userId: 'U1', channel: chV });
+      ok('picking a chapter already told is another session of it, and says so', /Part 1 \(again — another session of it\) of \*\*Ashen Road\*\*/.test(saidOf(again.last)), flat(saidOf(again.last)).slice(0, 160));
+
+      // 4 · an older quest as a chapter: the book, its part, from before the bot
+      const oa = await openV({ options: { name: 'Old Ash' }, kind: 'legacy', campaign: 'Ashen Road', part: 'new', since: '03/08', played: '1h30m' }, [PV]);
+      await runT('start', { name: String(oa.row?.number) });
+      const oaStart = dbHandle.prepare("SELECT text FROM quest_events WHERE guild_id='G1' AND number=? AND kind='start'").get(oa.row?.number)?.text;
+      ok('a quest from before the bot can be a chapter: the book on its room, its part, when it began and the time played; its first line says it',
+        oa.row?.instance_kind === 'legacy' && oa.row?.part === 3 && !!oa.row?.campaign_id && oa.row?.legacy_since === '03/08' && Number(oa.row?.played_ms) === 90 * 60000 && Number(oa.row?.merit_reward) === 0
+          && /^📖 /.test(oa.room?.name || '') && /Part 3 of \*\*Ashen Road\*\* · picked up from before the bot · begun 03\/08 · 1h 30m played before/.test(cardIn(oa.room))
+          && oaStart === 'Part 3, picked up from before the bot (begun 03/08), 1h 30m already played — 1 in it',
+        `${JSON.stringify({ k: oa.row?.instance_kind, p: oa.row?.part, s: oa.row?.legacy_since, pl: oa.row?.played_ms })} · ${oa.room?.name} · ${flat(cardIn(oa.room)).slice(0, 160)} · ${oaStart}`);
+
+      // 5 · /scene
+      const scSave = await gm({ commandName: 'scene', options: { _sub: 'save', name: 'Wolf Pack', merits: 2 } });
+      const scPlain = await fire({ channel: chV, userId: PLV, member: plainV, commandName: 'scene', options: { _sub: 'save', name: 'Nope' } });
+      const scList = await fire({ channel: chV, userId: PLV, member: plainV, commandName: 'scene', options: { _sub: 'list' } });
+      const wp = await openV({ options: { preset: 'Wolf Pack' } }, [PV]);
+      const wpL = await openV({ options: { name: 'Old Wolves', preset: 'Wolf Pack' }, kind: 'legacy' }, [PV]);
+      const scRm = await gm({ commandName: 'scene', options: { _sub: 'remove', name: 'Wolf Pack' } });
+      ok('/scene keeps the saved scenes — a GM saves and removes, anyone lists; /instance preset: opens one with its merits, which an older quest does not take',
+        /Scene \*\*Wolf Pack\*\* saved — `\/instance preset:Wolf Pack` opens it/.test(saidOf(scSave)) && /Only GMs keep scenes/.test(saidOf(scPlain)) && /Wolf Pack\*\* — 2 merits/.test(saidOf(scList))
+          && Number(wp.row?.merit_reward) === 2 && wp.row?.name === 'Wolf Pack' && Number(wpL.row?.merit_reward) === 0 && /Forgot \*\*Wolf Pack\*\*/.test(saidOf(scRm)),
+        `${flat(saidOf(scSave)).slice(0, 80)} · ${flat(saidOf(scList)).slice(0, 80)} · ${wp.row?.merit_reward}/${wpL.row?.merit_reward}`);
+
+      // 6 · no forum: never in another run's room; a forum that makes no room opens nothing there
+      dbHandle.prepare("UPDATE guild_config SET quest_instance_forum=NULL WHERE guild_id='G1'").run();
+      const nf1 = await gm({ commandName: 'instance', options: { name: 'Intruder' } }, sa.room);
+      const nf2 = await gm({ commandName: 'instance', options: { name: 'Fine Here' } });
+      const notForum = new FakeChannel('NF1', 0, 'not-a-forum', guild); channelsById.set('NF1', notForum);
+      dbHandle.prepare("UPDATE guild_config SET quest_instance_forum='NF1' WHERE guild_id='G1'").run();
+      const rb = await openV({ options: { name: 'Rolled Back' } }, [PV], sa.room);
+      dbHandle.prepare("UPDATE guild_config SET quest_instance_forum='FORUM1' WHERE guild_id='G1'").run();
+      ok('with no instance forum, /instance is refused in another run’s room — they would share its record — and asks anywhere else; a forum that makes no room opens nothing there',
+        /share its record/.test(saidOf(nf1)) && /Lone Hill/.test(saidOf(nf1)) && /What is it\?/.test(saidOf(nf2)) && !byName('Rolled Back') && /Nothing opened/.test(saidOf(rb.open)) && /share its record/.test(saidOf(rb.open)),
+        `${flat(saidOf(nf1)).slice(0, 100)} · ${flat(saidOf(nf2)).slice(0, 60)} · ${flat(saidOf(rb.open)).slice(0, 160)}`);
+
+      // 7 · /campaign add makes a chapter of an encounter or an older quest; remove stands it alone
+      const addE = await gm({ commandName: 'campaign', options: { _sub: 'add', campaign: 'Bright Coast', quest: loneHere.row?.number } });
+      const addL = await gm({ commandName: 'campaign', options: { _sub: 'add', campaign: 'Bright Coast', quest: wpL.row?.number } });
+      const rowE = qv(loneHere.row?.number), rowL = qv(wpL.row?.number);
+      const remL = await gm({ commandName: 'campaign', options: { _sub: 'remove', quest: wpL.row?.number } });
+      const rowL2 = qv(wpL.row?.number);
+      ok('/campaign add makes an encounter or an older quest a chapter — the next part — and remove stands it alone again, an older quest still one',
+        rowE?.instance_kind === 'chapter' && rowE?.part === 1 && /Part 1 of \*\*Bright Coast\*\*/.test(saidOf(addE))
+          && rowL?.instance_kind === 'legacy' && rowL?.part === 2 && /Part 2 of \*\*Bright Coast\*\*/.test(saidOf(addL))
+          && rowL2?.instance_kind === 'legacy' && rowL2?.part == null && !rowL2?.campaign_id && /stands alone again/.test(saidOf(remL)),
+        `${JSON.stringify([rowE?.instance_kind, rowE?.part, rowL?.instance_kind, rowL?.part, rowL2?.instance_kind, rowL2?.part])} · ${flat(saidOf(remL)).slice(0, 60)}`);
+
+      // 8 · the end card
+      const n = sa.row?.number;
+      await gm({ commandName: 'session', options: { _sub: 'add', user: PV2 } }, sa.room);
+      const e1 = await runT('end', {}, sa.room);
+      const order1 = idsInR(e1).filter(id => /^rend:(ok|rw|sum|no):/.test(id));
+      const who1 = optsOf(e1, /^rend:who:/);
+      ok('/run time end answers privately with the end card and pays nothing yet: merits not set, so Set rewards leads; everyone in it is ticked to be paid',
+        e1.i.deferred === true && /nothing is paid until you confirm/.test(saidOf(e1)) && /Merits: \*\*not set yet\*\*/.test(saidOf(e1))
+          && order1[0] === `rend:rw:${n}:e` && order1[1] === `rend:ok:${n}:e` && labelsOf(e1).includes('✏️ Set rewards')
+          && who1.length === 2 && who1.every(o => o.default === true) && qv(n)?.status === 'active',
+        `${flat(saidOf(e1)).slice(0, 200)} · ${order1} · ${JSON.stringify(who1.map(o => [o.value, o.default]))}`);
+      const wh = await fire({ channel: sa.room, userId: 'U1', isSelect: true, customId: `rend:who:${n}:e`, values: [PV], message: msg() });
+      const rwOpen = await pressV(`rend:rw:${n}:e`, sa.room);
+      const rwBad = await formV(`rendf:rw:${n}:e`, { merits: 'lots', rewards: '', title: '' }, sa.room);
+      const rwOk = await formV(`rendf:rw:${n}:e`, { merits: '4', rewards: 'A wolf pelt', title: 'Hill-walker' }, sa.room);
+      const sumOpen = await pressV(`rend:sum:${n}:e`, sa.room);
+      const sumNone = await formV(`rendf:sum:${n}:e`, { summary: '' }, sa.room);
+      const plainOk = await pressV(`rend:ok:${n}:e`, sa.room, PLV);
+      const cancelE = await pressV(`rend:no:${n}:e`, sa.room);
+      let kept = {}; try { kept = JSON.parse(qv(n)?.settle || '{}'); } catch {}
+      ok('the card leaves someone out, takes its rewards from the form — a bad number refused — and empties the summary; a player cannot press it; Cancel ends nothing and keeps all of it on the run',
+        new RegExp(`Paid: ${nm1} — not ${nm2}`).test(saidOf(wh)) && modalOf(rwOpen) === `rendf:rw:${n}:e` && /Merits are a whole number/.test(saidOf(rwBad))
+          && /\*\*4\*\* merits each/.test(saidOf(rwOk)) && /A wolf pelt/.test(saidOf(rwOk)) && /Title: \*\*Hill-walker\*\*/.test(saidOf(rwOk)) && idsInR(rwOk).filter(id => /^rend:(ok|rw)/.test(id))[0] === `rend:ok:${n}:e`
+          && modalOf(sumOpen) === `rendf:sum:${n}:e` && /No summary/.test(saidOf(sumNone)) && /Only a GM settles/.test(saidOf(plainOk)) && /Not ended — what you set is kept/.test(saidOf(cancelE))
+          && kept.merits === 4 && kept.title === 'Hill-walker' && kept.rewards === 'A wolf pelt' && kept.noSummary === true && (kept.unpaid || []).includes(PV2) && qv(n)?.status === 'active',
+        `${flat(saidOf(wh)).slice(0, 120)} · ${flat(saidOf(rwBad)).slice(0, 60)} · ${JSON.stringify(kept)}`);
+      const b1 = meritsOf(PV), b2 = meritsOf(PV2);
+      const e2 = await runT('end', {}, sa.room);
+      const conf = await pressV(`rend:ok:${n}:e`, sa.room);
+      let snapV = null; try { snapV = JSON.parse(qv(n)?.completion_snapshot || 'null'); } catch {}
+      ok('the card comes back as it was left; Confirm pays and titles only those ticked, says who was not paid, and keeps everyone on the record',
+        /\*\*4\*\* merits each/.test(saidOf(e2)) && new RegExp(`— not ${nm2}`).test(saidOf(e2)) && /No summary/.test(saidOf(e2))
+          && qv(n)?.status === 'completed' && Number(qv(n)?.merit_reward) === 4 && qv(n)?.rewards === 'A wolf pelt'
+          && meritsOf(PV) === b1 + 4 && meritsOf(PV2) === b2 && titled(PV, 'Hill-walker') && !titled(PV2, 'Hill-walker')
+          && new RegExp(`Not paid: ${nm2}`).test(saidOf(conf)) && /has ended and paid out/.test(saidOf(conf)) && JSON.stringify(snapV?.party) === JSON.stringify([PV])
+          && !!dbHandle.prepare("SELECT 1 FROM quest_summaries WHERE guild_id='G1' AND number=? AND user_id=?").get(n, PV2),
+        `${qv(n)?.status} · ${meritsOf(PV) - b1}/${meritsOf(PV2) - b2} · ${flat(saidOf(conf)).slice(0, 200)} · ${JSON.stringify(snapV?.party)}`);
+      const reo = await fire({ channel: sa.room, userId: 'U1', isButton: true, customId: `qreopen:${n}`, message: { id: nextId(), content: '', components: [], edit: async () => {} } });
+      ok('↩️ Reopen takes back exactly what was paid', meritsOf(PV) === b1 && meritsOf(PV2) === b2 && !titled(PV, 'Hill-walker') && qv(n)?.status === 'active',
+        `${meritsOf(PV) - b1}/${meritsOf(PV2) - b2} · ${qv(n)?.status} · ${flat(saidOf(reo)).slice(0, 80)}`);
+
+      // 9 · the wind-down's card: Later keeps; Pay & end now pays; the campaign counts what was paid
+      const n1 = c1.row?.number;
+      await runT('start', { name: String(n1) });
+      await gm({ commandName: 'session', options: { _sub: 'add', user: PV2 } }, c1.room);
+      const pv1 = meritsOf(PV), pv2 = meritsOf(PV2);
+      const wdv = await runT('winddown', {}, c1.room);
+      const later = await pressV(`rend:no:${n1}:w`, c1.room);
+      await fire({ channel: c1.room, userId: 'U1', isSelect: true, customId: `rend:who:${n1}:w`, values: [PV], message: msg() });
+      await formV(`rendf:rw:${n1}:w`, { merits: '1', rewards: '', title: '' }, c1.room);
+      const endW = await runT('end', {}, c1.room);
+      const payNow = await pressV(`rend:ok:${n1}:w`, c1.room);
+      const campShow = await gm({ commandName: 'campaign', options: { _sub: 'show', campaign: 'Ashen Road' } });
+      ok('/run time winddown answers with the same card — ✅ Pay & end now, ⏳ Later — what is set there waits for /run time end, and Pay & end now pays; the campaign card counts the merits paid, not the seats',
+        /is winding down — the clock stopped at/.test(saidOf(wdv)) && labelsOf(wdv).includes('✅ Pay & end now') && labelsOf(wdv).includes('⏳ Later') && /Later, then/.test(saidOf(later))
+          && /\*\*1\*\* merit each/.test(saidOf(endW)) && qv(n1)?.status === 'completed' && meritsOf(PV) === pv1 + 1 && meritsOf(PV2) === pv2
+          && /\*\*1\*\* merits paid/.test(saidOf(campShow)) && /Old Ash 📖 Part 3/.test(saidOf(campShow)),
+        `${flat(saidOf(wdv)).slice(0, 120)} · ${labelsOf(wdv)} · ${flat(saidOf(endW)).slice(0, 120)} · ${qv(n1)?.status} · ${flat(saidOf(campShow)).slice(0, 300)}`);
+
+      // 10 · nobody in it: nothing to pay
+      dbHandle.prepare("INSERT OR REPLACE INTO quests (guild_id, number, name, status, kind, created_at, run_channel_id, gm_id, started_at) VALUES ('G1', 997, 'Empty Hall', 'active', 'quest', 0, 'CV9', 'U1', ?)").run(Date.now());
+      dbHandle.prepare("DELETE FROM quest_members WHERE guild_id='G1' AND number=997").run();
+      const empty = await runT('end', { name: '997' });
+      ok('/run time end on a run with nobody in it says there is nobody to pay', /Nobody is in \*\*#997-Empty Hall\*\* to pay/.test(saidOf(empty)), flat(saidOf(empty)).slice(0, 120));
+      dbHandle.prepare("UPDATE quests SET status='completed' WHERE guild_id='G1' AND number=997").run();
+    } finally {
+      guild.members.fetch = realFetchV;
+      dbHandle.prepare("UPDATE guild_config SET quest_instance_forum=? WHERE guild_id='G1'").run(forumWas);
+    }
+    const threwV = loggedV.filter(l => /ReferenceError|TypeError|is not a function|Cannot read|is not defined|SqliteError|no such column/.test(l));
+    console.error = realErrV;
+    ok('nothing in the V walk threw', threwV.length === 0, threwV.slice(0, 3).join('\n        '));
   }
 
   // ── No button, modal or select id throws on a junk payload ──────────

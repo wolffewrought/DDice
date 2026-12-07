@@ -1427,7 +1427,9 @@ const EXPORTS = ['chunkLines', 'rulesFor', 'abilityNeeds', 'belowBar', 'resolveD
   'scrollSheets', 'scrollInked', 'scrollPartCuts', 'scrollFaces', 'PSCROLL_TINT',
   // Build U, the run clock (2026-11-23): the quarter-hour, a run not yet
   // started, the clock in words, the off-the-record replay.
-  'quarterUp', 'isUnstarted', 'runClockWords', 'instanceStartWords', 'saveSlashOptions', 'slashOptionsShim', 'replayAsSlash', 'QUARTER_MS'];
+  'quarterUp', 'isUnstarted', 'runClockWords', 'instanceStartWords', 'saveSlashOptions', 'slashOptionsShim', 'replayAsSlash', 'QUARTER_MS',
+  // Build V (2026-12-07): /instance's steps, a chapter of either kind, the end card.
+  'isChapterRun', 'instanceIcon', 'instanceAside', 'instanceMerits', 'runSettle', 'answerByFollowUps'];
 
 let loaded = null;
 function loadIndex(src) {
@@ -1466,8 +1468,8 @@ function testBuilders(src) {
                      'help', 'library', 'npc', 'quest', 'quiz', 'roll', 'spell', 'standing']) {
       ok(`/${n} is registered`, !!by[n]);
     }
-    ok('thirty-two commands registered \\u2014 /campaign joined 2026-09-24, /edit 2026-10-13, /rp and /existence 2026-10-15; /encounter became /instance and the old /instance /session 2026-11-06; /initiative 2026-11-10; /health and /heal 2026-11-15; /timer and /narrate 2026-11-17; /run 2026-11-23',
-      cmds.length === 32 && cmds.some(c => c.name === 'run') && cmds.some(c => c.name === 'narrate') && cmds.some(c => c.name === 'timer') && cmds.some(c => c.name === 'health') && cmds.some(c => c.name === 'heal') && cmds.some(c => c.name === 'initiative') && cmds.some(c => c.name === 'instance') && cmds.some(c => c.name === 'session') && !cmds.some(c => c.name === 'encounter') &&
+    ok('thirty-three commands registered \\u2014 /campaign joined 2026-09-24, /edit 2026-10-13, /rp and /existence 2026-10-15; /encounter became /instance and the old /instance /session 2026-11-06; /initiative 2026-11-10; /health and /heal 2026-11-15; /timer and /narrate 2026-11-17; /run 2026-11-23; /scene 2026-12-07',
+      cmds.length === 33 && cmds.some(c => c.name === 'scene') && cmds.some(c => c.name === 'run') && cmds.some(c => c.name === 'narrate') && cmds.some(c => c.name === 'timer') && cmds.some(c => c.name === 'health') && cmds.some(c => c.name === 'heal') && cmds.some(c => c.name === 'initiative') && cmds.some(c => c.name === 'instance') && cmds.some(c => c.name === 'session') && !cmds.some(c => c.name === 'encounter') &&
       cmds.some(c => c.name === 'campaign') && cmds.some(c => c.name === 'edit') && cmds.some(c => c.name === 'rp') && cmds.some(c => c.name === 'existence'));
     // /edit: the private route to the Edit (DDice) box. The list is the
     // bot's own and NPC lines only, buttons excluded, newest first, and a
@@ -2184,11 +2186,14 @@ ok('block order is a contract — a disordered thread rebuilds in sequence',
       /sub === 'recap'/.test(src) &&
       /A draft, for you to edit/.test(src) &&
       /if \(interaction\.options\.getBoolean\('post'\)\)/.test(src));
-    ok('the completion options the handler reads are actually declared',
-      /setName\('summary'\)\.setDescription\('Your telling of it/.test(src) &&
-      /setName\('title'\)\.setDescription\('A title every survivor earns/.test(src));
-    ok('a quest can grant its party a title, stamped with its name',
-      /for \(const id of party\) grantTitle\(gid, id, earned, \{ source: questTag\(quest\)/.test(src));
+    // Build V (2026-12-07): the title and the summary come from the end
+    // card's form, no longer from options on /run time end.
+    ok('the completion reads its title and its tale from the end card, not from options',
+      /const earned = String\(forcedC\.title \?\? ''\)\.trim\(\)\.slice\(0, 60\);/.test(src) &&
+      /const tale = String\(forcedC\.summary \?\? ''\)\.trim\(\);/.test(src) &&
+      !/setName\('title'\)\.setDescription\('A title every survivor earns/.test(src));
+    ok('a quest can grant those it paid a title, stamped with its name',
+      /for \(const id of paid\) grantTitle\(gid, id, earned, \{ source: questTag\(quest\)/.test(src));
     ok('one door serves both subjects, and refuses both at once',
       /async function handleTitles\(interaction, group\)/.test(src) &&
       /A player or an NPC, not both/.test(src));
@@ -2697,7 +2702,7 @@ ok('block order is a contract — a disordered thread rebuilds in sequence',
     ok('the rest of build I, 5e: the auto-fight shows the modifier it added, an NPC card shows the six and AC, /char set makes no bare sheet',
       (src.match(/⚡ \$\{it\.dex\} DEX = \*\*\$\{it\.total\}\*\*/g) || []).length === 2 && !/⚡ \$\{f\.stats\.dex\} DEX/.test(src) &&
       /\/\/ 5e \(cold audit\): no rerolls, no Luck, HP from the statblock\./.test(src) &&
-      /if \(is5e\(gid\) && !getChar\(gid, targetId\)\)/.test(src) && /\`played:\\` is for an older quest brought in/.test(src));
+      /if \(is5e\(gid\) && !getChar\(gid, targetId\)\)/.test(src) && /The time played reads like \\`6h\\`, \\`2h30m\\` or \\`90m\\`/.test(src));
     // Build K (2026-11-08): a player's own advantage waits on a GM.
     ok('every player roll asks first: typed (both branches, after their checks, before anything is spent), /roll, 5e checks, /fight before the feint spends',
       /const hold = !allowed && await holdWanted\(message\.guild, gid, uid, mode\);/.test(src)
@@ -2896,22 +2901,29 @@ ok('block order is a contract — a disordered thread rebuilds in sequence',
       /if \(sub === 'add' && isEncounter\(run\)\) \{/.test(src) && /return seatOnInstance\(interaction, run\);/.test(src) &&
       /quest_spinoff \?\? 0\) && !quest\.instance_of && quest\.status !== 'active'\)/.test(src) &&
       /if \(sub !== 'show' && !\(await isGm\(interaction\.guild, interaction\.user\.id\)\)\)/.test(src));
-    ok('/session complete with no summary offers one drafted from the log: use it, edit it, or end without',
-      /function draftEndingFromLog\(gid, quest, names\)/.test(src) && /return offerDraftedEnding\(interaction, gid, run, title\);/.test(src) &&
-      /setCustomId\(`sessend:use:\$\{key\}`\)/.test(src) && /setCustomId\(`sessend:edit:\$\{key\}`\)/.test(src) && /setCustomId\(`sessend:none:\$\{key\}`\)/.test(src) &&
-      /startsWith\('sessend:'\)\) return handleSessionEnd\(interaction\);/.test(src) && /startsWith\('sessendform:'\)\) return handleSessionEnd\(interaction\);/.test(src) &&
+    // Build V (2026-12-07): the drafted summary rides on the end card,
+    // used unless the GM changes it or empties it; the old card's presses
+    // say they have gone.
+    ok('/run time end drafts a summary from the log onto the end card: kept, changed, or emptied for none',
+      /function draftEndingFromLog\(gid, quest, names\)/.test(src) && /return offerEndCard\(interaction, gid, run\);/.test(src) &&
+      /function endCardSummary\(gid, q, t, names\)/.test(src) && /if \(t\.s\.noSummary\) return null;/.test(src) &&
+      /setCustomId\(`rend:sum:\$\{n\}:\$\{m\}`\)/.test(src) && /if \(text\) \{ s\.summary = text\.slice\(0, 4000\); s\.noSummary = false; \} else \{ delete s\.summary; s\.noSummary = true; \}/.test(src) &&
+      /startsWith\('sessend:'\)\) return interaction\.reply\(\{ ephemeral: true, content: '[^']{0,12}That draft has gone/.test(src) &&
+      !/function offerDraftedEnding|function handleSessionEnd|const pendingEndings/.test(src) &&
       /\.filter\(t => t && !\/ \(is seated\|is taken out\|departs before the payout\)\$\/\.test\(t\)\);/.test(src));
     // /instance (2026-11-06, was /encounter): three kinds of run opened
     // without the board, one row kind underneath; adopting a running board
     // quest; record:true keeping every word typed in the room.
-    ok('/instance opens an encounter, a chapter or an older quest; adopts a running quest; records its room on request',
+    // Build V (2026-12-07): the kind, the campaign and the chapter are
+    // asked by buttons; an older quest may be a chapter too.
+    ok('/instance opens an encounter or an older quest, standalone or a chapter; adopts a running quest; records its room on request',
       /ALTER TABLE quests ADD COLUMN instance_kind TEXT/.test(src) && /ALTER TABLE quests ADD COLUMN part INTEGER/.test(src) &&
       /ALTER TABLE quests ADD COLUMN legacy_since TEXT/.test(src) && /ALTER TABLE quests ADD COLUMN record_all INTEGER DEFAULT 0/.test(src) &&
-      /const INSTANCE_KINDS = \{/.test(src) && /if \(kind === 'chapter' && !camp\) return interaction\.reply/.test(src) &&
-      /const merits = interaction\.options\.getInteger\('merits'\) \?\? \(kind === 'legacy' \? 0 : \(preset\?\.merits \?\? 0\)\);/.test(src) &&
+      /const INSTANCE_KINDS = \{/.test(src) &&
+      /function instanceMerits\(p\) \{\s*if \(p\.meritsTyped != null\) return p\.meritsTyped;\s*if \(p\.kind === 'legacy'\) return null;/.test(src) &&
       /if \(adopt != null\) return adoptRunningQuest\(interaction, gid, adopt, recordOpt\);/.test(src) &&
-      /instance_kind: p\.kind \|\| 'encounter', part, legacy_since: p\.legacySince \?\? null, record_all: p\.record \? 1 : 0,/.test(src) &&
-      /const part = p\.kind === 'chapter' \? \(p\.part \?\? \(camp \? nextChapterPart\(gid, camp\.id\) : null\)\) : null;/.test(src) &&
+      /instance_kind: p\.kind === 'legacy' \? 'legacy' : camp \? 'chapter' : 'encounter', part, legacy_since: p\.legacySince \?\? null, record_all: p\.record \? 1 : 0,/.test(src) &&
+      /const part = camp \? \(p\.partNew \|\| p\.part == null \? nextChapterPart\(gid, camp\.id\) : p\.part\) : null;/.test(src) &&
       /if \(message\.guild && content\) \{ try \{ recordRoomTalk\(message, content\); \}/.test(src) &&
       /function looksLikeTypedRoll\(content, gid = null\)/.test(src) &&
       /WHERE guild_id=\? AND run_thread_id=\? AND status='active' AND COALESCE\(record_all,0\)=1 AND COALESCE\(paused,0\)=0/.test(src));
@@ -2979,7 +2991,7 @@ ok('block order is a contract — a disordered thread rebuilds in sequence',
                 '/run time winddown', '/run time start|pause|resume|winddown|end', '/run time ready|adjust|show|list', '/quest run recap', '/quest run note', '/session add',
                 '/gm override interject', 'pages|roster', '/fight add', 'temp:true', '/npc temp',
                 '/standing title', '/standing association', 'Who is excluded', 'Maintain the hold',
-                '/session add|kick', '/instance start quest:N', 'kind:', 'record:true',
+                '/session add|kick', '/instance quest:N', '/instance name:', '/scene save', 'kind:', 'record:true',
                 '`/initiative`', 'roll:Players', 'signup:true', '**Roleplay**']
           .every(t => h.includes(t));
       })());
@@ -3015,8 +3027,8 @@ ok('block order is a contract — a disordered thread rebuilds in sequence',
       /const ENCOUNTER_IDLE_MS = 6 \* 3600 \* 1000;/.test(src) &&
       /has been quiet for \$\{Math\.round\(quiet \/ 3600000\)\}h/.test(src) &&
       !/updateQuest\([^)]*status: 'completed'[^)]*\)[^\n]*idle/.test(src));
-    ok('ending an encounter is the ordinary completion',
-      /return handleQuest\(interaction, \{ sub: 'complete', group: 'run', number: run\.number, summary, title \}\);/.test(src) &&
+    ok('ending an encounter is the ordinary completion, by way of the end card',
+      /await handleQuest\(answerByFollowUps\(interaction\), \{ sub: 'complete', group: 'run', number, summary: summary \|\| null, title: t\.title \|\| null, unpaid: t\.unpaid \}\);/.test(src) &&
       /const quest = await requireQuest\(interaction, gid, \(forced && typeof forced === 'object'\) \? forced\.number : null\);/.test(src));
     ok('a campaign has a card, notes, a situation, and one campaign per quest',
       /CREATE TABLE IF NOT EXISTS campaigns \(/.test(src) &&
@@ -3026,8 +3038,12 @@ ok('block order is a contract — a disordered thread rebuilds in sequence',
       /key: 'campaign_forum', name: 'campaigns', forum: true, gm: true/.test(src));
     ok('players see a campaign\'s public parts only',
       /Players see the public parts only/.test(src) && /You were there for \$\{mine\.length\} of/.test(src));
-    ok('an encounter started in a campaign run joins the campaign unasked',
-      /camp = campaignOfQuest\(gid, here\);/.test(src));
+    // Reversed by T, 2026-12-07: nothing is taken from the room. Its
+    // campaign is offered first in the list, never assumed.
+    ok('an instance opened in a campaign run\'s room stands alone unless the GM picks the campaign; the room\'s is listed first',
+      !/camp = campaignOfQuest\(gid, here\);/.test(src) &&
+      /roomCampaignId: campaignOfQuest\(gid, here\)\?\.id \?\? null,/.test(src) &&
+      /const open = openCampaigns\(gid, p\.roomCampaignId\)\.slice\(0, 25\);/.test(src));
     ok('/fight add brings a player into a running fight',
       /setName\('add'\)\.setDescription\('Bring a player into the current fight \(GM\)'\)/.test(src) &&
       /has fallen and cannot fight/.test(src) &&
@@ -4182,7 +4198,7 @@ function testBuildU2(mod, src) {
         /if \(interaction\.commandName === 'run'\) return await handleRunTime\(interaction\);/.test(src)
           && /\(interaction\.commandName === 'session' \|\| interaction\.commandName === 'run'\) && focusedOption\.name === 'name'/.test(src)
           && /\(interaction\.commandName === 'session' \|\| interaction\.commandName === 'run'\) && focusedOption\.name === 'run'/.test(src)
-          && /focusedOption\.name === 'title' && acCmd === 'run' && acSub === 'end'/.test(src)
+          && !/focusedOption\.name === 'title' && acCmd === 'run' && acSub === 'end'/.test(src)
           && /if \(interaction\.customId\.startsWith\('offrec:'\)\) return handleOffRecordButton\(interaction\);/.test(src));
       ok('an instance opens held: no start time, paused, not started, no first line yet; its card and its GM say so',
         /started_at: null, elapsed_ms: Number\(p\.playedMs\) \|\| 0, played_ms: Number\(p\.playedMs\) \|\| 0,\s*paused: 1, unstarted: 1,/.test(src)
@@ -4233,6 +4249,81 @@ function testBuildU2(mod, src) {
           return !/\/session (pause|resume|complete)\b|\/quest run (start|pause|resume|ready|winddown|complete)\b|\/instance list\b/.test(live.replace(/`\/session pause\|resume\|complete`, `\/quest run start\|pause\|resume\|ready\|winddown\|complete` and `\/instance list` are gone/, '').replace(/`\/quest run start` on a running quest wiped its record/, ''));
         })());
     }
+  });
+}
+
+// Build V (2026-12-07): /instance typed alone asks what the run is; nothing
+// is taken from the room; a chapter of either kind; /scene; the end card.
+function testBuildV(mod, src) {
+  return harness('build V · /instance and the end card', (ok, eq) => {
+    const { isChapterRun, instanceIcon, instanceAside, instanceMerits, runSettle, answerByFollowUps, instanceStartWords } = mod;
+    const M = 60000;
+    eq('a chapter is an instance with a part in a campaign, either kind; it wears the book',
+      [isChapterRun({ kind: 'encounter', instance_kind: 'chapter', part: 2, campaign_id: 1 }), isChapterRun({ kind: 'encounter', instance_kind: 'legacy', part: 3, campaign_id: 1 }),
+       isChapterRun({ kind: 'encounter', instance_kind: 'legacy', part: null, campaign_id: null }), isChapterRun({ kind: 'quest', part: 1, campaign_id: 1 })],
+      [true, true, false, false]);
+    eq('each kind its mark: an encounter, a chapter, an older quest made a chapter, an older quest, a board quest',
+      [instanceIcon({ kind: 'encounter', instance_kind: 'encounter' }), instanceIcon({ kind: 'encounter', instance_kind: 'chapter', part: 1, campaign_id: 1 }),
+       instanceIcon({ kind: 'encounter', instance_kind: 'legacy', part: 3, campaign_id: 1 }), instanceIcon({ kind: 'encounter', instance_kind: 'legacy' }), instanceIcon({ kind: 'quest' })],
+      ['\u{1F3AF}', '\u{1F4D6}', '\u{1F4D6}', '\u{1F5DD}️', '\u{1F5FA}️']);
+    eq('a run on its own says standalone; an older one says so before what it brings',
+      [instanceAside('G', { kind: 'encounter', instance_kind: 'encounter' }),
+       instanceAside('G', { kind: 'encounter', instance_kind: 'legacy', legacy_since: '12/09', played_ms: 90 * M }),
+       instanceAside('G', { kind: 'quest' })],
+      ['standalone', 'standalone · picked up from before the bot · begun 12/09 · 1h 30m played before', null]);
+    eq('merits: typed wins; an older quest pays only what is typed; a scene’s count; none set is settled at the end',
+      [instanceMerits({ meritsTyped: 0, kind: 'encounter', presetMerits: 3 }), instanceMerits({ meritsTyped: null, kind: 'legacy', presetMerits: 3 }),
+       instanceMerits({ meritsTyped: null, kind: 'encounter', presetMerits: 2 }), instanceMerits({ meritsTyped: null, kind: 'encounter', presetMerits: 0 }), instanceMerits({ meritsTyped: 5, kind: 'legacy' })],
+      [0, null, 2, null, 5]);
+    eq('an older quest made a chapter begins its record with its part',
+      instanceStartWords({ kind: 'encounter', instance_kind: 'legacy', part: 3, campaign_id: 1, legacy_since: '03/08', played_ms: 90 * M }, 1),
+      'Part 3, picked up from before the bot (begun 03/08), 1h 30m already played — 1 in it');
+    eq('the end card’s terms read back whole, or as nothing when they are not an object',
+      [JSON.stringify(runSettle({ settle: '{"merits":4,"unpaid":["2"]}' })), JSON.stringify(runSettle({ settle: '[1]' })), JSON.stringify(runSettle({ settle: 'nope' })), JSON.stringify(runSettle(null))],
+      ['{"merits":4,"unpaid":["2"]}', '{}', '{}', '{}']);
+    // ── a press that answers as a command would ──
+    const sent = [], edited = [];
+    const btn = { customId: 'rend:ok:7:e', user: { id: 'U' }, followUp: async (o) => { sent.push(o); return { id: `f${sent.length}` }; },
+      webhook: { editMessage: async (m, o) => { edited.push([m.id, o]); return m; } } };
+    const px = answerByFollowUps(btn);
+    px.deferReply();
+    ok('the press carries on as a command would: its first answer a follow-up, edited in place; the press itself is left as it was',
+      sent.length === 1 && /^\S+$/.test(sent[0]?.content || '') && px.customId === 'rend:ok:7:e' && px.user === btn.user && typeof px.options === 'undefined');
+    // ── what was built ──
+    const inst = src.slice(src.indexOf(".setName('instance').setDescription('Open a run without the board"), src.indexOf(".setName('scene').setDescription('Saved scenes"));
+    ok('/instance is typed alone: name, merits, preset, record and quest; the kind, the campaign, the part, when it began and the time played are buttons now',
+      inst.length > 0 && !/addSubcommand/.test(inst) && ['name', 'merits', 'preset', 'record', 'quest'].every(o => inst.includes(`setName('${o}')`))
+        && !['as', 'campaign', 'part', 'started', 'played'].some(o => inst.includes(`setName('${o}')`)));
+    ok('/scene saves, lists and removes the scenes; /instance preset: opens one',
+      /\.setName\('scene'\)\.setDescription\('Saved scenes/.test(src) && /if \(interaction\.commandName === 'scene'\) return await handleScene\(interaction\);/.test(src)
+        && /async function handleScene\(interaction\)/.test(src) && !/group === 'preset'/.test(src));
+    ok('the steps are routed: presses, picks and the form; the end card’s presses, its dropdown and its forms',
+      /if \(interaction\.customId\.startsWith\('ins:'\)\) return handleInstanceStep\(interaction\);/.test(src)
+        && /isStringSelectMenu\?\.\(\) && interaction\.customId\.startsWith\('ins:'\)\) \{\s*return handleInstanceStep\(interaction\)/.test(src)
+        && /if \(interaction\.customId\.startsWith\('insf:'\)\) return handleInstanceStep\(interaction\);/.test(src)
+        && /if \(interaction\.customId\.startsWith\('rend:'\)\) return handleEndCard\(interaction\);/.test(src)
+        && /isStringSelectMenu\?\.\(\) && interaction\.customId\.startsWith\('rend:'\)\) \{\s*return handleEndCard\(interaction\)/.test(src)
+        && /if \(interaction\.customId\.startsWith\('rendf:'\)\) return handleEndCard\(interaction\);/.test(src));
+    ok('nothing is taken from the room: the room’s campaign is only offered first',
+      !/camp = campaignOfQuest\(gid, here\);/.test(src) && /roomCampaignId: campaignOfQuest\(gid, here\)\?\.id \?\? null,/.test(src));
+    ok('with no forum an instance never opens in another run’s room: refused at the command, and rolled back if no room is made',
+      /if \(!getConfig\(gid\)\?\.quest_instance_forum\) \{\s*const other = liveRunInRoom\(gid, cid\);/.test(src)
+        && /const other = liveRunInRoom\(gid, p\.cid, number\);\s*if \(other\) \{\s*deleteQuest\(gid, number\);/.test(src));
+    ok('a chapter’s numbers count both kinds; /campaign add makes a chapter of either, remove stands it alone',
+      /AND kind='encounter' AND part IS NOT NULL"\)\.get\(gid, campId\)\?\.p \|\| 0\) \+ 1;/.test(src)
+        && /const part = partAsk \?\? \(q\.campaign_id === camp\.id && q\.part != null \? q\.part : nextChapterPart\(gid, camp\.id\)\);/.test(src)
+        && /updateQuest\(gid, number, \{ campaign_id: null, \.\.\.\(isEncounter\(q\) \? \{ part: null, \.\.\.\(instanceKindOf\(q\) === 'chapter' \? \{ instance_kind: 'encounter' \} : \{\}\) \} : \{\}\) \}\);/.test(src));
+    ok('/run time end and the wind-down answer with the end card; nothing is paid until Confirm',
+      /return offerEndCard\(interaction, gid, run\);/.test(src) && /const card = await endCardView\(interaction\.guild, gid, getQuest\(gid, quest\.number\) \|\| quest, 'wind'\);/.test(src)
+        && !/setName\('summary'\)\.setDescription\('Your telling of it/.test(src) && /try \{ db\.exec\('ALTER TABLE quests ADD COLUMN settle TEXT'\); \} catch \{\}/.test(src)
+        && /updateQuest\(gid, number, \{ merit_reward: t\.merits \?\? 0, rewards: t\.rewards \|\| null \}\);/.test(src));
+    ok('an instance may open with nobody ticked, and its GM is told how to seat players by the command that does it',
+      !/Tick at least one player first/.test(src) && /Seat players: \\`\/session add user:@Players\\`/.test(src)
+        && /`In it: \$\{named\.length \? named\.join\(', '\) : 'nobody yet'\}`,/.test(src));
+    ok('the completion pays and titles those the card left in, and keeps everyone on the record; Reopen takes back what was paid',
+      /const paid = party\.filter\(id => !leftOut\.has\(String\(id\)\)\);/.test(src) && /for \(const id of paid\) \{\s*const after = quest\.merit_reward > 0/.test(src)
+        && /at: Date\.now\(\), party: paid, merits: quest\.merit_reward \|\| 0,/.test(src) && /lines\.push\(`_Not paid: \$\{outNames\.join\(', '\)\}\._`\);/.test(src)
+        && /for \(const id of party\) ins\.run\(gid, number, id, questTag\(quest\)/.test(src));
   });
 }
 
@@ -4674,7 +4765,7 @@ function main() {
     }
     if (missing.length) console.log(`${C.yel}!${C.off} load                   ${C.dim}not exported: ${missing.join(', ')}${C.off}`);
 
-    for (const r of [testBuilders(src), testRules(mod), testPins(src), testBuildI(mod), testBuildJ(mod), testBuildK(mod), testBuildL(mod), testBuildN(src), testBuildO(mod, src), testBuildQ(mod, src), testBuildR(mod, src), testBuildS(mod, src), testBuildT(src), testBuildU(mod, src), testBuildU2(mod, src)]) {
+    for (const r of [testBuilders(src), testRules(mod), testPins(src), testBuildI(mod), testBuildJ(mod), testBuildK(mod), testBuildL(mod), testBuildN(src), testBuildO(mod, src), testBuildQ(mod, src), testBuildR(mod, src), testBuildS(mod, src), testBuildT(src), testBuildU(mod, src), testBuildU2(mod, src), testBuildV(mod, src)]) {
       assertions += r.pass;
       if (r.fails.length) {
         failedSteps.push(r.name);

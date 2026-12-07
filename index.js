@@ -1710,19 +1710,16 @@ function slashOptionsShim(saved) {
     getAttachment: (n) => leaf(n)?.attachment ?? null, getFocused: () => null,
   };
 }
-// The Confirm press, dressed as the slash command it stands for: its
-// options as typed, its answers as follow-ups to the press (the press
-// itself has answered the warning). The rehearsal room does the same.
-function replayAsSlash(btn, saved) {
+// A press that has answered already, carrying on as a command would: its
+// replies become follow-ups to the press. The off-the-record Confirm and
+// the end card's Confirm both work through it; the rehearsal room does
+// the same by its own road.
+function answerByFollowUps(btn, extra = {}) {
   const p = Object.create(btn);
   let first = null;
   const shape = (o) => (typeof o === 'string' ? { content: o } : { ...(o || {}) });
   const own = {
-    options: slashOptionsShim(saved), commandName: saved.command, customId: undefined, message: undefined,
-    replied: false, deferred: false, ddiceOffRecordOk: true,
-    isChatInputCommand: () => true, isCommand: () => true, isButton: () => false, isMessageComponent: () => false,
-    isAnySelectMenu: () => false, isStringSelectMenu: () => false, isModalSubmit: () => false,
-    isAutocomplete: () => false, isRepliable: () => true,
+    replied: false, deferred: false,
     async reply(o) { const x = shape(o); delete x.fetchReply; first = await btn.followUp(x); p.replied = true; return first; },
     async deferReply(o) { first = await btn.followUp({ content: '⏳', ephemeral: !!o?.ephemeral }); p.deferred = true; return first; },
     async editReply(o) {
@@ -1734,9 +1731,22 @@ function replayAsSlash(btn, saved) {
     async followUp(o) { return btn.followUp(shape(o)); },
     async deleteReply() { if (first && btn.webhook?.deleteMessage) await btn.webhook.deleteMessage(first).catch(() => {}); },
     async showModal() { throw new Error('A form cannot open from this press.'); },
+    ...extra,
   };
   for (const [k, v] of Object.entries(own)) Object.defineProperty(p, k, { value: v, writable: true, configurable: true, enumerable: true });
   return p;
+}
+// The Confirm press, dressed as the slash command it stands for: its
+// options as typed, its answers as follow-ups to the press (the press
+// itself has answered the warning).
+function replayAsSlash(btn, saved) {
+  return answerByFollowUps(btn, {
+    options: slashOptionsShim(saved), commandName: saved.command, customId: undefined, message: undefined,
+    ddiceOffRecordOk: true,
+    isChatInputCommand: () => true, isCommand: () => true, isButton: () => false, isMessageComponent: () => false,
+    isAnySelectMenu: () => false, isStringSelectMenu: () => false, isModalSubmit: () => false,
+    isAutocomplete: () => false, isRepliable: () => true,
+  });
 }
 async function offRecordGate(interaction, cmd) {
   if (interaction.ddiceOffRecordOk || !interaction.isChatInputCommand?.()) return false;
@@ -18465,17 +18475,23 @@ const INSTANCE_KINDS = {
   legacy:    { icon: '\u{1F5DD}\uFE0F', noun: 'quest', begins: 'the story picks up where it left off' },
 };
 function instanceKindOf(q) { return isEncounter(q) ? (INSTANCE_KINDS[q.instance_kind] ? q.instance_kind : 'encounter') : null; }
-function instanceIcon(q) { const k = instanceKindOf(q); return k ? INSTANCE_KINDS[k].icon : '\u{1F5FA}\uFE0F'; }
-// "Part 3 of The Hollow War", "begun 12/09", or nothing.
+// A chapter is a numbered part of a campaign: an encounter made one, or an
+// older quest picked up as one (T, 2026-12-07). Either wears the book.
+function isChapterRun(q) { return isEncounter(q) && q.part != null && !!q.campaign_id; }
+function instanceIcon(q) { const k = instanceKindOf(q); return k ? (isChapterRun(q) ? INSTANCE_KINDS.chapter.icon : INSTANCE_KINDS[k].icon) : '\u{1F5FA}️'; }
+// "Part 3 of The Hollow War", "standalone", "standalone · picked up from
+// before the bot · begun 12/09": where an instance stands, said everywhere
+// it is listed (T, 2026-12-07: a standalone run says so).
 function instanceAside(gid, q) {
   const k = instanceKindOf(q);
-  if (k === 'chapter') {
-    const camp = q.campaign_id ? db.prepare('SELECT name FROM campaigns WHERE guild_id=? AND id=?').get(gid, q.campaign_id) : null;
-    return `${q.part ? `Part ${q.part}` : 'A chapter'}${camp ? ` of **${camp.name}**` : ''}`;
-  }
-  if (k === 'legacy') return `picked up from before the bot${q.legacy_since ? ` \u00b7 begun ${q.legacy_since}` : ''}${Number(q.played_ms) > 0 ? ` \u00b7 ${fmtElapsed(Number(q.played_ms))} played before` : ''}`;
-  return null;
+  if (!k) return null;
+  const camp = q.campaign_id ? db.prepare('SELECT name FROM campaigns WHERE guild_id=? AND id=?').get(gid, q.campaign_id) : null;
+  const where = k === 'chapter' ? `${q.part ? `Part ${q.part}` : 'A chapter'}${camp ? ` of **${camp.name}**` : ''}`
+    : camp ? (q.part != null ? `Part ${q.part} of **${camp.name}**` : `part of **${camp.name}**`) : 'standalone';
+  if (k === 'legacy') return `${where} · picked up from before the bot${q.legacy_since ? ` · begun ${q.legacy_since}` : ''}${Number(q.played_ms) > 0 ? ` · ${fmtElapsed(Number(q.played_ms))} played before` : ''}`;
+  return where;
 }
+const capFirst = (t) => (t ? t[0].toUpperCase() + t.slice(1) : t);
 // Time as typed: "6h", "2h30m", "90m", "1.5h", "2:30". Null if it does not
 // read; a thousand hours at most.
 function parsePlayedMs(text) {
@@ -18489,16 +18505,36 @@ function parsePlayedMs(text) {
   if (ms == null || !Number.isFinite(ms) || ms <= 0) return null;
   return Math.min(ms, 1000 * 3600000);
 }
-// A part number already given to a chapter of this campaign.
-function chapterPartTaken(gid, campId, part) {
-  try { return !!db.prepare("SELECT 1 FROM quests WHERE guild_id=? AND campaign_id=? AND instance_kind='chapter' AND part=? LIMIT 1").get(gid, campId, part); }
+// A part number already given to a chapter of this campaign — an
+// encounter's or an older quest's, both count (T, 2026-12-07).
+function chapterPartTaken(gid, campId, part, exceptNumber = null) {
+  try { return !!db.prepare("SELECT 1 FROM quests WHERE guild_id=? AND campaign_id=? AND kind='encounter' AND part=? AND number<>? LIMIT 1").get(gid, campId, part, exceptNumber ?? -1); }
   catch { return false; }
 }
 // The next chapter's number in a campaign.
 function nextChapterPart(gid, campId) {
-  try { return (db.prepare("SELECT MAX(part) AS p FROM quests WHERE guild_id=? AND campaign_id=? AND instance_kind='chapter'").get(gid, campId)?.p || 0) + 1; }
+  try { return (db.prepare("SELECT MAX(part) AS p FROM quests WHERE guild_id=? AND campaign_id=? AND kind='encounter' AND part IS NOT NULL").get(gid, campId)?.p || 0) + 1; }
   catch { return 1; }
 }
+// The chapters a campaign has so far, one line per part — the latest
+// session of each — for the chapter list /instance shows.
+function campaignChapters(gid, campId) {
+  let rows = [];
+  try { rows = db.prepare("SELECT * FROM quests WHERE guild_id=? AND campaign_id=? AND kind='encounter' AND part IS NOT NULL ORDER BY part DESC, number DESC").all(gid, campId); } catch {}
+  const seen = new Map();
+  for (const q of rows) { const e = seen.get(q.part); if (e) e.sessions++; else seen.set(q.part, { part: q.part, q, sessions: 1 }); }
+  return [...seen.values()];
+}
+// A run already living in this room: with no instance forum, a new one
+// would open here and share its record (T, 2026-12-07).
+function liveRunInRoom(gid, cid, exceptNumber = null) {
+  if (!gid || !cid) return null;
+  try {
+    return db.prepare(`SELECT * FROM quests WHERE guild_id=? AND status='active' AND (run_thread_id=? OR run_channel_id=?) AND number<>?
+                       ORDER BY number DESC LIMIT 1`).get(gid, cid, cid, exceptNumber ?? -1) || null;
+  } catch { return null; }
+}
+const noSharedRoomWords = (q) => `❌ This is **${questTag(q)}**’s room, and with no instance forum set a new run would open here and share its record. Open it in another channel, or give every run a room of its own: \`/config channels questinstances channel:#your-forum\`.`;
 
 // The one-quest rule does not see encounters: they are spontaneous, so a
 // player mid-quest can still be jumped by bandits (T, 2026-09-24).
@@ -18634,6 +18670,9 @@ try { db.exec('ALTER TABLE quests ADD COLUMN winding_at INTEGER'); } catch {}
 // A run opened ahead of play (T, 2026-11-23): seated, its room open, the
 // clock held and nothing recorded until its GM says /run time start.
 try { db.exec('ALTER TABLE quests ADD COLUMN unstarted INTEGER DEFAULT 0'); } catch {}
+// The end card's terms, kept on the run as they are set (T, 2026-12-07):
+// merits, other rewards, a title, who is left out of the pay, the summary.
+try { db.exec('ALTER TABLE quests ADD COLUMN settle TEXT'); } catch {}
 try { db.exec('ALTER TABLE stories ADD COLUMN draft_at INTEGER'); } catch {}
 function logQuestEvent(gid, number, kind, text, actor = null, { msgId = null, parts = null, whole = null } = {}) {
   const q = getQuest(gid, number);
@@ -19050,7 +19089,7 @@ async function archiveFinishedRun(client, guild, gid, quest, { gmId, partyNames 
     const camp = q.campaign_id ? db.prepare('SELECT name FROM campaigns WHERE guild_id=? AND id=?').get(gid, q.campaign_id) : null;
     const played = Number(q.played_ms) || 0;
     const head = [
-      `${instanceIcon(q)} **${questTag(q)}** \u2014 ${RUN_KIND_WORDS[kind][0]}${camp ? ` of **${camp.name}**${kind === 'chapter' && q.part ? `, part ${q.part}` : ''}` : ''}`,
+      `${instanceIcon(q)} **${questTag(q)}** — ${RUN_KIND_WORDS[kind][0]}${camp ? ` of **${camp.name}**${q.part != null ? `, part ${q.part}` : ''}` : isEncounter(q) ? ', standalone' : ''}`,
       `\u23F1\uFE0F **${fmtElapsed(runMs)}**${played > 0 ? ` (${fmtElapsed(played)} of it before the bot)` : ''} \u00b7 finished <t:${Math.floor((Number(q.stage_at) || Date.now()) / 1000)}:d>`,
       `\u{1F465} ${partyNames.join(', ') || 'nobody'}`,
       ...(merits > 0 ? [`\u{1F396}\uFE0F +${merits} merit${merits === 1 ? '' : 's'} each`] : []),
@@ -22184,94 +22223,201 @@ function summonSpecNames(gid, spec) {
   return out;
 }
 
+// /instance (T, 2026-12-07): typed alone, it asks — button by button, in
+// one private message — what the run is: an encounter, or a quest from
+// before the bot; standalone, or part of a campaign; which campaign and
+// which chapter of it; for an older quest, when it began and how long it
+// was played; then who is in it. Nothing is taken from the room it is
+// typed in. `quest:` still adopts a board quest that is already running,
+// and `preset:` starts from a saved scene (/scene).
 async function handleEncounter(interaction) {
   const gid = interaction.guild.id, uid = interaction.user.id;
+  if (!(await isGm(interaction.guild, uid))) return interaction.reply({ content: '❌ Only GMs open instances.', ephemeral: true });
+  // quest: adopts a board quest that is already running — a room if it
+  // has none, and the recording switch either way.
+  const adopt = interaction.options.getInteger('quest');
+  const recordOpt = interaction.options.getBoolean('record');
+  if (adopt != null) return adoptRunningQuest(interaction, gid, adopt, recordOpt);
+  const presetName = (interaction.options.getString('preset') || '').trim();
+  const preset = presetName ? db.prepare('SELECT * FROM encounter_presets WHERE guild_id=? AND name=? COLLATE NOCASE').get(gid, presetName) : null;
+  if (presetName && !preset) return interaction.reply({ ephemeral: true, content: `❌ No scene called **${presetName}** — \`/scene list\` has them.` });
+  const name = ((interaction.options.getString('name') || '').trim() || preset?.name || '').slice(0, 80);
+  if (!name) return interaction.reply({ ephemeral: true, content: '❌ Name it with `name:` — or start from a saved scene with `preset:`, or adopt a board quest already running with `quest:`.' });
+  const cid = interactionChannelId(interaction);
+  // With no instance forum a run opens where it is called — never in
+  // another run's room, where the two would share one record.
+  if (!getConfig(gid)?.quest_instance_forum) {
+    const other = liveRunInRoom(gid, cid);
+    if (other) return interaction.reply({ ephemeral: true, allowedMentions: { parse: [] }, content: noSharedRoomWords(other) });
+  }
+  if (!allChars(gid).some(ch => !isFallen(gid, ch.user_id)))
+    return interaction.reply({ ephemeral: true, content: '❌ Nobody living has a character sheet yet — there is no one to seat.' });
+  // The room's own campaign, if it has one, leads the campaign list —
+  // offered, never assumed.
+  const here = db.prepare('SELECT * FROM quests WHERE guild_id=? AND (run_thread_id=? OR run_channel_id=?) ORDER BY number DESC LIMIT 1').get(gid, cid, cid);
+  const key = pendEncounter({ gid, uid, name, cid, picked: {}, step: 'kind', kind: null, where: null, campaignId: null, part: null, partNew: false,
+    roomCampaignId: campaignOfQuest(gid, here)?.id ?? null,
+    meritsTyped: interaction.options.getInteger('merits'), presetName: preset?.name ?? null, presetMerits: preset ? (Number(preset.merits) || 0) : null,
+    legacySince: null, playedMs: 0, record: !!recordOpt });
+  return interaction.reply({ ephemeral: true, ...(await instanceStepView(gid, interaction.guild, pendingEncounters.get(key), key)) });
+}
+
+// The merits an instance opens with, or null: settled on the end card
+// (T, 2026-12-07). An older quest pays only what is typed; the others take
+// a saved scene's too.
+function instanceMerits(p) {
+  if (p.meritsTyped != null) return p.meritsTyped;
+  if (p.kind === 'legacy') return null;
+  return Number(p.presetMerits) > 0 ? Number(p.presetMerits) : null;
+}
+function openCampaigns(gid, firstId = null) {
+  let rows = [];
+  try { rows = db.prepare("SELECT * FROM campaigns WHERE guild_id=? AND status<>'completed' ORDER BY id DESC").all(gid); } catch {}
+  const first = rows.find(c => c.id === firstId);
+  return first ? [first, ...rows.filter(c => c !== first)] : rows;
+}
+// The headline every step carries: what it is, where it stands, what it pays.
+function instanceHead(gid, p) {
+  const camp = p.campaignId ? getCampaign(gid, p.campaignId) : null;
+  const legacy = p.kind === 'legacy';
+  const icon = camp ? INSTANCE_KINDS.chapter.icon : p.kind ? INSTANCE_KINDS[p.kind].icon : '\u{1F3B2}';
+  const part = camp ? (p.partNew || p.part == null ? nextChapterPart(gid, camp.id) : p.part) : null;
+  const merits = p.kind ? instanceMerits(p) : null;
+  return `${icon} **${p.name}**`
+    + (p.kind ? ` · ${legacy ? 'a quest from before the bot' : 'an encounter'}` : '')
+    + (camp ? ` · Part ${part}${p.partNew || p.part == null ? '' : ' (again — another session of it)'} of **${camp.name}**` : p.where === 'alone' ? ' · standalone' : '')
+    + (legacy ? `${p.legacySince ? ` · begun ${p.legacySince}` : ''}${p.playedMs ? ` · ${fmtElapsed(p.playedMs)} played already` : ''}` : '')
+    + (p.kind ? (merits ? ` · ${merits} merit${merits === 1 ? '' : 's'} each` : ' · rewards settled at the end') : '')
+    + (p.presetName ? ` · scene **${p.presetName}**` : '') + (p.record ? ' · \u{1F4DD} recording all talk' : '');
+}
+// Each step of /instance, as the one private message shows it.
+async function instanceStepView(gid, guild, p, key, note = '') {
+  const { ActionRowBuilder: IR, ButtonBuilder: IB, ButtonStyle: IS, StringSelectMenuBuilder: ISel } = require('discord.js');
+  const cancel = () => new IB().setCustomId(`encno:${key}`).setLabel('Cancel').setStyle(IS.Secondary);
+  const say = (lines, rows) => ({ allowedMentions: { parse: [] }, components: rows,
+    content: [note, instanceHead(gid, p), ...lines].filter(Boolean).join('\n').slice(0, 1900) });
+  if (p.step === 'kind') return say(['What is it?'], [new IR().addComponents(
+    new IB().setCustomId(`ins:${key}:kind:encounter`).setLabel('\u{1F3AF} Encounter').setStyle(IS.Primary),
+    new IB().setCustomId(`ins:${key}:kind:legacy`).setLabel('\u{1F5DD}️ Quest from before the bot').setStyle(IS.Primary), cancel())]);
+  if (p.step === 'where') {
+    const open = openCampaigns(gid);
+    return say([open.length ? 'Standalone, or part of a campaign?' : 'Standalone? _No campaigns yet — `/campaign create` makes one._'], [new IR().addComponents(
+      new IB().setCustomId(`ins:${key}:alone`).setLabel('\u{1F9ED} Standalone').setStyle(IS.Primary),
+      new IB().setCustomId(`ins:${key}:camp`).setLabel(open.length ? '\u{1F5FA}️ Part of a campaign' : '\u{1F5FA}️ No campaigns yet').setStyle(IS.Secondary).setDisabled(!open.length),
+      cancel())]);
+  }
+  if (p.step === 'camp') {
+    const open = openCampaigns(gid, p.roomCampaignId).slice(0, 25);
+    if (!open.length) { p.step = 'where'; return instanceStepView(gid, guild, p, key, '_No campaigns yet — `/campaign create` makes one._'); }
+    return say(['Which campaign?'], [
+      new IR().addComponents(new ISel().setCustomId(`ins:${key}:cpick`).setPlaceholder('The campaign').addOptions(open.map(c => {
+        const o = { label: String(c.name).slice(0, 100), value: String(c.id) };
+        const d = c.id === p.roomCampaignId ? 'This room’s campaign' : String(c.description || '').trim();
+        if (d) o.description = d.slice(0, 100);
+        return o;
+      }))),
+      new IR().addComponents(cancel())]);
+  }
+  if (p.step === 'part') {
+    const camp = getCampaign(gid, p.campaignId);
+    const next = nextChapterPart(gid, p.campaignId);
+    const opts = [{ label: `➕ Part ${next} — a new chapter`, value: 'new' },
+      ...campaignChapters(gid, p.campaignId).slice(0, 24).map(c => ({ label: `Part ${c.part} · ${c.q.name}`.slice(0, 100), value: String(c.part),
+        description: `${c.q.status === 'completed' ? '✅ told' : c.q.status === 'active' ? (isUnstarted(c.q) ? '⏸️ not started' : '▶️ going') : 'planned'}${c.sessions > 1 ? ` · ${c.sessions} sessions` : ''} — another session of it`.slice(0, 100) }))];
+    return say([`Which chapter of **${camp?.name ?? 'the campaign'}**?`], [
+      new IR().addComponents(new ISel().setCustomId(`ins:${key}:ppick`).setPlaceholder('The chapter').addOptions(opts)),
+      new IR().addComponents(cancel())]);
+  }
+  if (p.step === 'form') return say(['When did it begin, and how long was it already played? Either may be left out.'], [new IR().addComponents(
+    new IB().setCustomId(`ins:${key}:form`).setLabel('\u{1F4DD} Fill it in').setStyle(IS.Primary),
+    new IB().setCustomId(`ins:${key}:skip`).setLabel('Skip').setStyle(IS.Secondary), cancel())]);
+  // The roster: every living character with HP and what holds them.
+  const roster = await encounterRosterMenus(guild, gid);
+  if (!roster.menus.length) return say(['❌ Nobody living has a character sheet yet — there is no one to seat.'], [new IR().addComponents(cancel())]);
+  const icon = p.campaignId ? INSTANCE_KINDS.chapter.icon : INSTANCE_KINDS[p.kind || 'encounter'].icon;
+  const noun = p.kind === 'legacy' ? 'quest' : p.campaignId ? 'chapter' : 'encounter';
+  const rows = roster.menus.map((m, i) => new IR().addComponents(
+    new ISel().setCustomId(`encpick:${key}:${i}`)
+      .setPlaceholder(roster.menus.length > 1 ? `Who is in it? (list ${i + 1} of ${roster.menus.length})` : 'Who is in it?')
+      .setMinValues(0).setMaxValues(m.length).addOptions(m)));
+  rows.push(new IR().addComponents(
+    new IB().setCustomId(`encgo:${key}`).setLabel(`${icon} Open the ${noun}`).setStyle(IS.Success), cancel()));
+  return say([ENCOUNTER_PICK_HINT, roster.more ? '_The roster is longer than four lists — `/session add` seats the rest._' : ''], rows);
+}
+// A press, a pick or the form on /instance's private message.
+async function handleInstanceStep(interaction) {
+  const modal = interaction.customId.startsWith('insf:');
+  const [, key, what, arg] = interaction.customId.split(':');
+  const p = pendingEncounters.get(key);
+  const answer = (o) => (modal && !interaction.isFromMessage?.()) ? interaction.reply({ ephemeral: true, ...o }) : interaction.update(o);
+  if (!p || p.gid !== interaction.guild.id) return answer({ content: '⏳ That draft has gone — run `/instance` again.', components: [] }).catch(() => {});
+  if (interaction.user.id !== p.uid) return interaction.reply({ ephemeral: true, content: '❌ That draft is not yours.' });
+  const gid = p.gid;
+  p.at = Date.now();
+  let note = '';
+  if (modal) {
+    const since = String(interaction.fields.getTextInputValue('since') || '').trim().slice(0, 40);
+    const playedRaw = String(interaction.fields.getTextInputValue('played') || '').trim();
+    const playedMs = playedRaw ? parsePlayedMs(playedRaw) : 0;
+    if (playedRaw && playedMs == null) note = `❌ The time played reads like \`6h\`, \`2h30m\` or \`90m\` — not **${playedRaw.slice(0, 40)}**.`;
+    else { p.legacySince = since || null; p.playedMs = playedMs || 0; p.step = 'roster'; }
+    return answer(await instanceStepView(gid, interaction.guild, p, key, note));
+  }
+  if (what === 'kind') { p.kind = arg === 'legacy' ? 'legacy' : 'encounter'; p.step = 'where'; }
+  else if (what === 'alone') { p.where = 'alone'; p.campaignId = null; p.part = null; p.partNew = false; p.step = p.kind === 'legacy' ? 'form' : 'roster'; }
+  else if (what === 'camp') { p.where = 'camp'; p.step = 'camp'; }
+  else if (what === 'cpick') {
+    const camp = getCampaign(gid, parseInt(interaction.values?.[0], 10));
+    if (!camp || camp.status === 'completed') { note = '❌ That campaign is not open.'; p.step = 'camp'; }
+    else {
+      p.campaignId = camp.id;
+      // A campaign with no chapters yet goes straight to Part 1.
+      if (campaignChapters(gid, camp.id).length) p.step = 'part';
+      else { p.part = null; p.partNew = true; p.step = p.kind === 'legacy' ? 'form' : 'roster'; }
+    }
+  }
+  else if (what === 'ppick') {
+    const v = String(interaction.values?.[0] || '');
+    // A new part is numbered as it opens, not here: two drafts at once
+    // would both be told the same number (cold audit).
+    if (v === 'new') { p.part = null; p.partNew = true; } else { p.part = parseInt(v, 10) || null; p.partNew = !p.part; }
+    p.step = p.kind === 'legacy' ? 'form' : 'roster';
+  }
+  else if (what === 'form') {
+    const { ModalBuilder: IM, TextInputBuilder: IT, TextInputStyle: ITS, ActionRowBuilder: IR } = require('discord.js');
+    const since = new IT().setCustomId('since').setLabel('When it began (e.g. 12/09)').setStyle(ITS.Short).setRequired(false).setMaxLength(40);
+    if (p.legacySince) since.setValue(p.legacySince);
+    const played = new IT().setCustomId('played').setLabel('Time already played (e.g. 6h or 2h30m)').setStyle(ITS.Short).setRequired(false).setMaxLength(20);
+    if (p.playedMs) played.setValue(fmtElapsed(p.playedMs).replace(/\s+/g, ''));
+    return interaction.showModal(new IM().setCustomId(`insf:${key}`).setTitle('From before the bot')
+      .addComponents(new IR().addComponents(since), new IR().addComponents(played)));
+  }
+  else if (what === 'skip') { p.step = 'roster'; }
+  return interaction.update(await instanceStepView(gid, interaction.guild, p, key, note));
+}
+
+// /scene (T, 2026-12-07: moved out of /instance, so /instance can be typed
+// alone): a saved scene — its name, its merits, the monsters it summons.
+async function handleScene(interaction) {
+  const gid = interaction.guild.id, uid = interaction.user.id;
   const sub = interaction.options.getSubcommand();
-  const group = interaction.options.getSubcommandGroup(false);
-  const gm = await isGm(interaction.guild, uid);
-
-  if (group === 'preset') {
-    if (sub === 'list') {
-      const rows = db.prepare('SELECT * FROM encounter_presets WHERE guild_id=? ORDER BY name').all(gid);
-      if (!rows.length) return interaction.reply({ ephemeral: true, content: '\u{1F3AF} No saved scenes yet \u2014 `/instance preset save`.' });
-      return interaction.reply({ ephemeral: true, content: ['\u{1F3AF} **Saved scenes**',
-        ...rows.map(r => `\u00b7 **${r.name}** \u2014 ${r.merits || 0} merits${r.npcs ? ` \u00b7 ${r.npcs}` : ''}`)].join('\n').slice(0, 1900) });
-    }
-    if (!gm) return interaction.reply({ content: '\u274C Only GMs keep scenes.', ephemeral: true });
-    const nameP = interaction.options.getString('name').trim().slice(0, 80);
-    if (sub === 'remove') {
-      const gone = db.prepare('DELETE FROM encounter_presets WHERE guild_id=? AND name=? COLLATE NOCASE').run(gid, nameP).changes;
-      return interaction.reply({ ephemeral: true, content: gone ? `\u2705 Forgot **${nameP}**.` : `\u274C No scene called **${nameP}**.` });
-    }
-    const npcsP = (interaction.options.getString('npcs') || '').trim().slice(0, 200) || null;
-    db.prepare(`INSERT INTO encounter_presets (guild_id, name, merits, npcs, by_id, at) VALUES (?,?,?,?,?,?)
-                ON CONFLICT(guild_id, name) DO UPDATE SET merits=excluded.merits, npcs=excluded.npcs, by_id=excluded.by_id, at=excluded.at`)
-      .run(gid, nameP, interaction.options.getInteger('merits') ?? 0, npcsP, uid, Date.now());
-    return interaction.reply({ ephemeral: true, content: `\u2705 Scene **${nameP}** saved \u2014 \`/instance start name:${nameP} preset:${nameP}\` runs it.` });
+  if (sub === 'list') {
+    const rows = db.prepare('SELECT * FROM encounter_presets WHERE guild_id=? ORDER BY name').all(gid);
+    if (!rows.length) return interaction.reply({ ephemeral: true, content: '\u{1F3AF} No saved scenes yet — `/scene save`.' });
+    return interaction.reply({ ephemeral: true, content: ['\u{1F3AF} **Saved scenes** — `/instance preset:` opens one',
+      ...rows.map(r => `· **${r.name}** — ${r.merits || 0} merits${r.npcs ? ` · ${r.npcs}` : ''}`)].join('\n').slice(0, 1900) });
   }
-
-  if (!gm) return interaction.reply({ content: '\u274C Only GMs open instances.', ephemeral: true });
-
-  if (sub === 'start') {
-    // quest: adopts a board quest that is already running \u2014 a room if it
-    // has none, and the recording switch either way.
-    const adopt = interaction.options.getInteger('quest');
-    const recordOpt = interaction.options.getBoolean('record');
-    if (adopt != null) return adoptRunningQuest(interaction, gid, adopt, recordOpt);
-    const presetName = (interaction.options.getString('preset') || '').trim();
-    const preset = presetName ? db.prepare('SELECT * FROM encounter_presets WHERE guild_id=? AND name=? COLLATE NOCASE').get(gid, presetName) : null;
-    if (presetName && !preset) return interaction.reply({ ephemeral: true, content: `\u274C No scene called **${presetName}**.` });
-    const name = ((interaction.options.getString('name') || '').trim() || preset?.name || '').slice(0, 80);
-    if (!name) return interaction.reply({ ephemeral: true, content: '\u274C Name it with `name:` \u2014 or adopt a board quest that is already running with `quest:`.' });
-    const kind = INSTANCE_KINDS[interaction.options.getString('as')] ? interaction.options.getString('as') : 'encounter';
-    // An older quest may bring the time it was already played.
-    const playedRaw = (interaction.options.getString('played') || '').trim();
-    if (playedRaw && kind !== 'legacy')
-      return interaction.reply({ ephemeral: true, content: '\u274C \`played:\` is for an older quest brought in \u2014 \`as:legacy\`.' });
-    const playedMs = kind === 'legacy' && playedRaw ? parsePlayedMs(playedRaw) : null;
-    if (kind === 'legacy' && playedRaw && playedMs == null)
-      return interaction.reply({ ephemeral: true, content: `\u274C \`played:\` reads like \`6h\`, \`2h30m\` or \`90m\` \u2014 not **${playedRaw.slice(0, 40)}**.` });
-    // A legacy quest pays only what the GM sets; the others take a preset's too.
-    const merits = interaction.options.getInteger('merits') ?? (kind === 'legacy' ? 0 : (preset?.merits ?? 0));
-    const campRaw = (interaction.options.getString('campaign') || '').trim();
-    let camp = campRaw ? findCampaign(gid, campRaw) : null;
-    if (campRaw && !camp) return interaction.reply({ ephemeral: true, content: `\u274C No campaign called **${campRaw}**.` });
-    const cid = interactionChannelId(interaction);
-    // Started inside a campaign quest's run thread? Then it is part of that
-    // campaign without being told.
-    if (!camp) {
-      const here = db.prepare('SELECT * FROM quests WHERE guild_id=? AND (run_thread_id=? OR run_channel_id=?) LIMIT 1').get(gid, cid, cid);
-      camp = campaignOfQuest(gid, here);
-    }
-    if (kind === 'chapter' && !camp) return interaction.reply({ ephemeral: true, content: '\u{1F4D6} A chapter belongs to a campaign \u2014 add `campaign:`.' });
-    // The next part is numbered when the chapter opens, not here: two
-    // drafts at once would both be told the same number (cold audit).
-    const partAsked = kind === 'chapter' ? interaction.options.getInteger('part') : null;
-    const part = kind === 'chapter' ? (partAsked ?? nextChapterPart(gid, camp.id)) : null;
-    const partTaken = partAsked != null && chapterPartTaken(gid, camp.id, partAsked);
-    const legacySince = kind === 'legacy' ? ((interaction.options.getString('started') || '').trim().slice(0, 40) || null) : null;
-    const record = !!recordOpt;
-    // The party is picked, not typed: every living character listed with HP
-    // and what is holding them; the GM ticks who is in it, and the press
-    // opens the encounter in its own thread (T, 2026-10-08).
-    const roster = await encounterRosterMenus(interaction.guild, gid);
-    if (!roster.menus.length) return interaction.reply({ ephemeral: true, content: '\u274C Nobody living has a character sheet yet \u2014 there is no one to seat.' });
-    const kw = INSTANCE_KINDS[kind];
-    const head = `${kw.icon} **${name}**${kind === 'chapter' ? ` \u00b7 Part ${part}${partTaken ? ' (again \u2014 another session of it)' : ''} of **${camp.name}**` : camp ? ` \u00b7 part of **${camp.name}**` : ''}`
-      + `${kind === 'legacy' ? ` \u00b7 from before the bot${legacySince ? `, begun ${legacySince}` : ''}${playedMs ? `, ${fmtElapsed(playedMs)} played already` : ''}` : ''}`
-      + `${merits ? ` \u00b7 ${merits} merits each` : kind === 'legacy' ? ' \u00b7 no merits unless you set them' : ''}${preset ? ` \u00b7 scene **${preset.name}**` : ''}${record ? ' \u00b7 \u{1F4DD} recording all talk' : ''}`;
-    const key = pendEncounter({ gid, uid, name, merits, campaignId: camp?.id ?? null, presetName: preset?.name ?? null, cid, head, picked: {}, kind, part: partAsked, legacySince, record, playedMs: playedMs || 0 });
-    const { ActionRowBuilder: ER, ButtonBuilder: EB, ButtonStyle: ES, StringSelectMenuBuilder: ESel } = require('discord.js');
-    const rows = roster.menus.map((m, i) => new ER().addComponents(
-      new ESel().setCustomId(`encpick:${key}:${i}`)
-        .setPlaceholder(roster.menus.length > 1 ? `Who is in it? (list ${i + 1} of ${roster.menus.length})` : 'Who is in it?')
-        .setMinValues(0).setMaxValues(m.length).addOptions(m)));
-    rows.push(new ER().addComponents(
-      new EB().setCustomId(`encgo:${key}`).setLabel(`${kw.icon} Open the ${kw.noun}`).setStyle(ES.Success),
-      new EB().setCustomId(`encno:${key}`).setLabel('Cancel').setStyle(ES.Secondary)));
-    return interaction.reply({ ephemeral: true, components: rows, content: [head, ENCOUNTER_PICK_HINT,
-      roster.more ? `_The roster is longer than four lists \u2014 \`/session add\` seats the rest._` : ''].filter(Boolean).join('\n') });
+  if (!(await isGm(interaction.guild, uid))) return interaction.reply({ content: '❌ Only GMs keep scenes.', ephemeral: true });
+  const nameP = interaction.options.getString('name').trim().slice(0, 80);
+  if (sub === 'remove') {
+    const gone = db.prepare('DELETE FROM encounter_presets WHERE guild_id=? AND name=? COLLATE NOCASE').run(gid, nameP).changes;
+    return interaction.reply({ ephemeral: true, content: gone ? `✅ Forgot **${nameP}**.` : `❌ No scene called **${nameP}**.` });
   }
+  const npcsP = (interaction.options.getString('npcs') || '').trim().slice(0, 200) || null;
+  db.prepare(`INSERT INTO encounter_presets (guild_id, name, merits, npcs, by_id, at) VALUES (?,?,?,?,?,?)
+              ON CONFLICT(guild_id, name) DO UPDATE SET merits=excluded.merits, npcs=excluded.npcs, by_id=excluded.by_id, at=excluded.at`)
+    .run(gid, nameP, interaction.options.getInteger('merits') ?? 0, npcsP, uid, Date.now());
+  return interaction.reply({ ephemeral: true, content: `✅ Scene **${nameP}** saved — \`/instance preset:${nameP}\` opens it.` });
 }
 
 // Seating on an instance the GM opened (no board, no applications): the
@@ -22294,13 +22440,13 @@ async function seatOnInstance(interaction, quest) {
     `\u2705 **${nm}** seated in **${questTag(quest)}**.`);
 }
 
-// /instance start quest:N \u2014 a board quest already running gets a room if
+// /instance quest:N — a board quest already running gets a room if
 // it has none, and the recording switch either way. Nothing else changes:
 // it stays the board's run, worked with /session like any other.
 async function adoptRunningQuest(interaction, gid, number, record) {
   const q = getQuest(gid, number);
   if (!q) return interaction.reply({ ephemeral: true, content: `\u274C No quest #${String(number).padStart(3, '0')}.` });
-  if (q.status !== 'active') return interaction.reply({ ephemeral: true, content: `\u274C **${questTag(q)}** is not running \u2014 \`/instance start quest:\` adopts a run that is going.` });
+  if (q.status !== 'active') return interaction.reply({ ephemeral: true, content: `\u274C **${questTag(q)}** is not running — \`/instance quest:\` adopts a run that is going.` });
   const recLine = record == null ? '' : record ? '\n\u{1F4DD} Everything said in its thread is now recorded for the log.' : '\n\u{1F4DD} Plain talk is no longer recorded; rolls and roleplay through the bot still are.';
   // The room is told after the GM is answered, so the answer is never late.
   const announce = (home) => {
@@ -22328,7 +22474,7 @@ async function adoptRunningQuest(interaction, gid, number, record) {
   announce(opened.thread.id);
 }
 
-const ENCOUNTER_PICK_HINT = 'Tick who is in it, then press **Open** below. Nobody can join by themselves \u2014 later seats are `/session add`.';
+const ENCOUNTER_PICK_HINT = 'Tick who is in it, then press **Open** below — or open it with nobody yet and seat them after. Nobody can join by themselves: seats are `/session add`.';
 
 // Say something in the encounter's room. Run from inside the room it is the
 // reply itself; from elsewhere it lands in the room and the GM gets a private
@@ -22392,7 +22538,7 @@ async function handleEncounterPick(interaction) {
   const [kind, key, idxS] = interaction.customId.split(':');
   const p = pendingEncounters.get(key);
   if (!p || p.gid !== interaction.guild.id)
-    return interaction.update({ content: '\u23F3 That draft has gone \u2014 run `/instance start` again.', components: [] }).catch(() => {});
+    return interaction.update({ content: '⏳ That draft has gone — run `/instance` again.', components: [] }).catch(() => {});
   if (interaction.user.id !== p.uid) return interaction.reply({ ephemeral: true, content: '\u274C That picker is not yours.' });
   if (kind === 'encno') { pendingEncounters.delete(key); return interaction.update({ content: '\u2705 Nothing opened.', components: [] }); }
   if (kind === 'encpick') {
@@ -22401,14 +22547,18 @@ async function handleEncounterPick(interaction) {
     const names = [];
     for (const id of all) names.push(await getDisplayName(interaction.guild, id));
     // The lists stay; only the headline moves, so the GM sees the count.
-    return interaction.update({ content: [p.head, all.length ? `In it: ${names.join(', ')}` : 'Nobody ticked yet.', ENCOUNTER_PICK_HINT].join('\n') });
+    return interaction.update({ allowedMentions: { parse: [] }, content: [instanceHead(p.gid, p), all.length ? `In it: ${names.join(', ')}` : 'Nobody ticked yet.', ENCOUNTER_PICK_HINT].join('\n') });
   }
+  // Nobody ticked is allowed: it opens empty, set up ahead, and the GM is
+  // told how to seat them (T, 2026-12-07).
   const party = [...new Set(Object.values(p.picked).flat())];
-  if (!party.length) return interaction.reply({ ephemeral: true, content: '\u274C Tick at least one player first.' });
   pendingEncounters.delete(key);
-  await interaction.update({ content: `${p.head}\n\u23F3 Opening…`, components: [] });
+  const head = instanceHead(p.gid, p);
+  // Merits left blank are settled on the end card (T, 2026-12-07).
+  p.merits = instanceMerits(p) ?? 0;
+  await interaction.update({ content: `${head}\n⏳ Opening…`, components: [], allowedMentions: { parse: [] } });
   const out = await openEncounter(interaction.client, interaction.guild, p, party);
-  return interaction.editReply({ content: `${p.head}\n${out.gmLine}`, allowedMentions: { parse: [] } });
+  return interaction.editReply({ content: `${head}\n${out.gmLine}`, allowedMentions: { parse: [] } });
 }
 
 // Creates the row, seats the party, opens the room in the instance forum,
@@ -22419,8 +22569,8 @@ async function openEncounter(client, guild, p, party) {
   const gid = p.gid;
   const preset = p.presetName ? db.prepare('SELECT * FROM encounter_presets WHERE guild_id=? AND name=? COLLATE NOCASE').get(gid, p.presetName) : null;
   const camp = p.campaignId ? db.prepare('SELECT * FROM campaigns WHERE guild_id=? AND id=?').get(gid, p.campaignId) : null;
-  // A chapter with no part asked for takes the next one now, as it opens.
-  const part = p.kind === 'chapter' ? (p.part ?? (camp ? nextChapterPart(gid, camp.id) : null)) : null;
+  // A chapter's part: the one picked, or the next, numbered now as it opens.
+  const part = camp ? (p.partNew || p.part == null ? nextChapterPart(gid, camp.id) : p.part) : null;
   const number = createQuest(gid, { name: p.name, merit_reward: p.merits, created_by: p.uid, run_channel_id: p.cid });
   // createQuest writes a listing; an instance is a run from its opening —
   // seated and roomed, its clock held and nothing recorded until its GM
@@ -22429,15 +22579,21 @@ async function openEncounter(client, guild, p, party) {
     kind: 'encounter', status: 'active', gm_id: p.uid, started_at: null, elapsed_ms: Number(p.playedMs) || 0, played_ms: Number(p.playedMs) || 0,
     paused: 1, unstarted: 1, last_tick_ms: 0, last_recap_ms: 0, stage: 'approved', stage_at: Date.now(),
     run_thread_id: null, campaign_id: camp?.id ?? null, last_activity: Date.now(),
-    instance_kind: p.kind || 'encounter', part, legacy_since: p.legacySince ?? null, record_all: p.record ? 1 : 0,
+    instance_kind: p.kind === 'legacy' ? 'legacy' : camp ? 'chapter' : 'encounter', part, legacy_since: p.legacySince ?? null, record_all: p.record ? 1 : 0,
   });
   for (const id of party) setQuestMember(gid, number, id, 'party');
   // Its first line — "Encounter begins" — is written by /run time start.
-  archiveHeaderTouch(client, guild, gid, getQuest(gid, number));
   const opened = await openRunThread(client, guild, gid, getQuest(gid, number));
   const room = opened.thread;
   let unrecorded = false;
   if (!room) {
+    // No room of its own, and this is another run's: the two would share
+    // one record, so nothing is opened (T, 2026-12-07).
+    const other = liveRunInRoom(gid, p.cid, number);
+    if (other) {
+      deleteQuest(gid, number);
+      return { quest: null, room: null, gmLine: [`⚠️ **Nothing opened.** ${opened.why || 'No room could be opened.'}`, noSharedRoomWords(other)].join('\n') };
+    }
     // No room: where it was called from is its home, as it always was.
     // Recording is of a thread only \u2014 a shared channel would record
     // bystanders (cold audit).
@@ -22447,6 +22603,7 @@ async function openEncounter(client, guild, p, party) {
     updateQuest(gid, number, { run_thread_id: inThread ? origin.id : null, ...(unrecorded ? { record_all: 0 } : {}) });
   }
   const quest = getQuest(gid, number);
+  archiveHeaderTouch(client, guild, gid, quest);
   let stepped = null, castNames = [];
   if (preset?.npcs) {
     stepped = summonSpec(gid, preset.npcs);
@@ -22460,10 +22617,10 @@ async function openEncounter(client, guild, p, party) {
   const kw = INSTANCE_KINDS[instanceKindOf(quest)];
   const aside = instanceAside(gid, quest);
   const card = [
-    `${kw.icon} **${kw.noun[0].toUpperCase() + kw.noun.slice(1)} \u2014 ${questTag(quest)}**`,
-    aside ? `_${aside[0].toUpperCase() + aside.slice(1)}._` : camp ? `_Part of **${camp.name}**._` : '',
-    `In it: ${named.join(', ')}`,
-    p.merits ? `\u{1F396}\uFE0F **${p.merits}** merits each at the end.` : '',
+    `${instanceIcon(quest)} **${capFirst(kw.noun)} — ${questTag(quest)}**`,
+    aside ? `_${capFirst(aside)}._` : '',
+    `In it: ${named.length ? named.join(', ') : 'nobody yet'}`,
+    p.merits ? `\u{1F396}️ **${p.merits}** merits each at the end.` : '\u{1F396}️ Rewards are settled at the end.',
     stepped?.made?.length ? `\u{1F9DF} Out of the library: ${stepped.made.join(', ')}` : '',
     stepped?.missing?.length ? `\u26A0\uFE0F Not in the library: ${stepped.missing.join(', ')}` : '',
     castNames.length ? `\u{1F3AD} The cast, as enemies: ${castNames.join(', ')} \u2014 they join every fight and initiative here; \`/session npcs\` changes it.` : '',
@@ -22480,9 +22637,14 @@ async function openEncounter(client, guild, p, party) {
   }
   try { await syncQuestBook(client, guild, gid, quest); } catch {}
   if (camp) refreshCampaignCard(client, guild, camp.id).catch(() => {});
+  // Then the GM is told how to seat players, by the command that does it
+  // (T, 2026-12-07).
   return { quest, room, gmLine: [
-    `✅ **${questTag(quest)}** is open${room ? ` in <#${room.id}>` : ' here'} with ${party.length} in it.`,
-    '⏸️ Its clock waits — `/run time start` when you begin; nothing is recorded until then.',
+    party.length ? `✅ **${questTag(quest)}** is open${room ? ` in <#${room.id}>` : ' here'} with ${party.length} in it.`
+      : `✅ **${questTag(quest)}** is open${room ? ` in <#${room.id}>` : ' here'} — nobody is seated yet.`,
+    `\u{1FA91} Seat players: \`/session add user:@Players\`${room ? ` in <#${room.id}>` : ' here'}, or from anywhere with \`name:${quest.name}\` · \`/session kick\` takes one out.`,
+    party.length ? '⏸️ Its clock waits — `/run time start` when you begin; nothing is recorded until then.'
+      : '⏸️ Its clock waits — `/run time start` when you begin, once someone is seated; nothing is recorded until then.',
     opened.why ? `\u26A0\uFE0F **No room opened.** ${opened.why}` : '',
     unrecorded ? '\u{1F4DD} Nothing is recorded: recording needs a thread of its own, and this runs in a shared channel.' : '',
     stepped?.missing?.length ? `\u26A0\uFE0F Not in the library: ${stepped.missing.join(', ')}` : '',
@@ -22494,7 +22656,7 @@ function instanceStartWords(q, n) {
   const kind = instanceKindOf(q) || 'encounter';
   const played = Number(q.played_ms) || 0;
   const words = kind === 'chapter' ? `Part ${q.part ?? '?'} begins`
-    : kind === 'legacy' ? `Picked up from before the bot${q.legacy_since ? ` (begun ${q.legacy_since})` : ''}${played ? `, ${fmtElapsed(played)} already played` : ''}`
+    : kind === 'legacy' ? `${q.part != null && q.campaign_id ? `Part ${q.part}, picked` : 'Picked'} up from before the bot${q.legacy_since ? ` (begun ${q.legacy_since})` : ''}${played ? `, ${fmtElapsed(played)} already played` : ''}`
     : 'Encounter begins';
   return `${words} — ${n} in it`;
 }
@@ -22536,10 +22698,13 @@ function campaignCardText(guild, gid, camp) {
   const done = entries.filter(q => q.status === 'completed');
   const live = entries.filter(q => q.status === 'active');
   const parts = campaignParticipants(gid, camp.id);
-  const merits = done.reduce((a, q) => a + (q.merit_reward || 0) * getQuestMembers(gid, q.number, 'party').length, 0);
+  // Merits paid: each run's, times those it paid — the end card may leave
+  // someone out (T, 2026-12-07); the completion's snapshot says who.
+  const paidOf = (q) => { try { const s = JSON.parse(q.completion_snapshot || 'null'); if (Array.isArray(s?.party)) return s.party.length; } catch {} return getQuestMembers(gid, q.number, 'party').length; };
+  const merits = done.reduce((a, q) => a + (q.merit_reward || 0) * paidOf(q), 0);
   const notes = db.prepare('SELECT text, at FROM campaign_notes WHERE guild_id=? AND campaign_id=? ORDER BY at DESC LIMIT 5').all(gid, camp.id);
   const mark = (q) => q.archived_at ? '\u{1F4E6}' : q.status === 'completed' ? '\u2705' : q.status === 'active' ? (isUnstarted(q) ? '⏸️' : q.winding_down ? '\u{1F6CC}' : '▶️') : '\u{1F4CB}';
-  const kindOf = (q) => isEncounter(q) ? ` ${instanceIcon(q)}${instanceKindOf(q) === 'chapter' && q.part ? ` Part ${q.part}` : ''}` : q.instance_of ? '' : ' \u{1F4DC}';
+  const kindOf = (q) => isEncounter(q) ? ` ${instanceIcon(q)}${q.part != null ? ` Part ${q.part}` : ''}` : q.instance_of ? '' : ' \u{1F4DC}';
   return [
     `\u{1F5FA}\uFE0F **${camp.name}**${camp.status === 'completed' ? ' \u2014 _completed_' : ''}`,
     camp.description ? `_${camp.description}_` : '',
@@ -22623,7 +22788,7 @@ async function handleCampaign(interaction) {
     const r = db.prepare('INSERT INTO campaigns (guild_id, name, description, gm_id, created_at) VALUES (?,?,?,?,?)')
       .run(gid, name, description, uid, Date.now());
     refreshCampaignCard(interaction.client, interaction.guild, r.lastInsertRowid).catch(() => {});
-    return interaction.reply({ ephemeral: true, content: `\u2705 **${name}** begins. Link runs with \`campaign:\` on \`/quest create\` and \`/instance start\` (\`as:chapter\` numbers the parts), or \`/campaign add\`.` });
+    return interaction.reply({ ephemeral: true, content: `✅ **${name}** begins. A board quest joins with \`campaign:\` on \`/quest create\`; \`/instance\` asks for each run of its own, numbering its chapters; \`/campaign add\` brings in one that exists.` });
   }
 
   if (sub === 'add' || sub === 'remove') {
@@ -22634,27 +22799,34 @@ async function handleCampaign(interaction) {
       return interaction.reply({ ephemeral: true, content: `\u274C Link the listing (#${String(q.instance_of).padStart(3, '0')}) \u2014 its runs follow it.` });
     if (sub === 'remove') {
       const was = q.campaign_id;
-      // A chapter is a part of a campaign; out of one, it is an encounter.
-      const wasChapter = instanceKindOf(q) === 'chapter';
-      updateQuest(gid, number, { campaign_id: null, ...(wasChapter ? { instance_kind: 'encounter', part: null } : {}) });
+      // Out of its campaign an instance stands alone again: a chapter is an
+      // encounter once more, an older quest keeps what it was (T, 2026-12-07).
+      updateQuest(gid, number, { campaign_id: null, ...(isEncounter(q) ? { part: null, ...(instanceKindOf(q) === 'chapter' ? { instance_kind: 'encounter' } : {}) } : {}) });
       if (was) refreshCampaignCard(interaction.client, interaction.guild, was).catch(() => {});
-      return interaction.reply({ ephemeral: true, content: `\u2705 **${questTag(q)}** unlinked.${wasChapter ? ' It is an encounter again \u2014 a chapter needs a campaign.' : ''}` });
+      return interaction.reply({ ephemeral: true, content: `✅ **${questTag(q)}** unlinked.${isEncounter(q) && was ? ' It stands alone again.' : ''}` });
     }
-    // part: \u2014 an instance linked as a numbered chapter (2026-11-07).
+    // part: — which chapter an instance becomes (2026-11-07).
     const partAsk = interaction.options.getInteger('part');
     if (partAsk != null && !isEncounter(q))
-      return interaction.reply({ ephemeral: true, content: `\u274C \`part:\` is for runs opened with \`/instance\` \u2014 **${questTag(q)}** is a board quest and keeps its place by date.` });
+      return interaction.reply({ ephemeral: true, content: `❌ \`part:\` is for runs opened with \`/instance\` — **${questTag(q)}** is a board quest and keeps its place by date.` });
     const camp = pick(); if (!camp) return;
     if (q.campaign_id && q.campaign_id !== camp.id) {
       const other = getCampaign(gid, q.campaign_id);
-      return interaction.reply({ ephemeral: true, content: `\u274C **${questTag(q)}** already belongs to **${other?.name ?? 'another campaign'}** \u2014 one campaign each. \`/campaign remove quest:${number}\` first.` });
+      return interaction.reply({ ephemeral: true, content: `❌ **${questTag(q)}** already belongs to **${other?.name ?? 'another campaign'}** — one campaign each. \`/campaign remove quest:${number}\` first.` });
     }
-    updateQuest(gid, number, { campaign_id: camp.id, ...(partAsk != null ? { instance_kind: 'chapter', part: partAsk } : {}) });
+    if (isEncounter(q)) {
+      // An instance joins a campaign as one of its chapters: the part asked
+      // for, or the next — an encounter or an older quest alike; a
+      // standalone run is never "part of" one without a number (T, 2026-12-07).
+      const part = partAsk ?? (q.campaign_id === camp.id && q.part != null ? q.part : nextChapterPart(gid, camp.id));
+      updateQuest(gid, number, { campaign_id: camp.id, part, ...(instanceKindOf(q) === 'encounter' ? { instance_kind: 'chapter' } : {}) });
+      refreshCampaignCard(interaction.client, interaction.guild, camp.id).catch(() => {});
+      const again = chapterPartTaken(gid, camp.id, part, number);
+      return interaction.reply({ ephemeral: true, content: `✅ **${questTag(q)}** is now \u{1F4D6} Part ${part} of **${camp.name}**.${again ? ` _Part ${part} was already there — this is another session of it._` : ''}` });
+    }
+    updateQuest(gid, number, { campaign_id: camp.id });
     refreshCampaignCard(interaction.client, interaction.guild, camp.id).catch(() => {});
-    const again = partAsk != null && db.prepare("SELECT 1 FROM quests WHERE guild_id=? AND campaign_id=? AND instance_kind='chapter' AND part=? AND number<>? LIMIT 1").get(gid, camp.id, partAsk, number);
-    return interaction.reply({ ephemeral: true, content: partAsk != null
-      ? `\u2705 **${questTag(q)}** is now \u{1F4D6} Part ${partAsk} of **${camp.name}**.${again ? ` _Part ${partAsk} was already there \u2014 this is another session of it._` : ''}`
-      : `\u2705 **${questTag(q)}** is now part of **${camp.name}**.` });
+    return interaction.reply({ ephemeral: true, content: `✅ **${questTag(q)}** is now part of **${camp.name}**.` });
   }
 
   if (sub === 'note') {
@@ -23474,10 +23646,10 @@ async function handleRunTime(interaction) {
     if (run.status === 'completed') return interaction.reply({ ephemeral: true, content: `❌ **${questTag(run)}** is already completed.` });
     if (run.status !== 'active') return interaction.reply({ ephemeral: true, content: `❌ **${questTag(run)}** is not running.` });
     if (isUnstarted(run)) return interaction.reply({ ephemeral: true, content: `❌ **${questTag(run)}** never started — \`/run time start\` starts it; \`/quest delete number:${run.number}\` drops it.` });
-    const summary = interaction.options.getString('summary');
-    const title = interaction.options.getString('title');
-    if (summary && summary.trim()) return handleQuest(interaction, { sub: 'complete', group: 'run', number: run.number, summary, title });
-    return offerDraftedEnding(interaction, gid, run, title);
+    if (!getQuestMembers(gid, run.number, 'party').length && !getQuestMembers(gid, run.number, 'departed').length)
+      return interaction.reply({ ephemeral: true, content: `❌ Nobody is in **${questTag(run)}** to pay — \`/session add\` seats them, or \`/quest delete number:${run.number}\` drops it.` });
+    // Nothing is paid until the GM confirms (T, 2026-12-07).
+    return offerEndCard(interaction, gid, run);
   }
   // start, pause, resume, winddown and ready are the run's own leaves.
   return handleQuest(interaction, { sub, group: 'run', number: run.number });
@@ -23700,9 +23872,8 @@ async function sessionThread(interaction, gid, run) {
   return interaction.editReply({ content: `\u{1F6AA} **${questTag(run)}** \u2192 <#${opened.thread.id}>. The party has been pulled in.${opened.moved ? `\n${opened.moved}` : ''}` });
 }
 
-// /run time end with no summary: the log drafted into a telling, for
-// the GM to take, change or leave out. With nothing logged it simply ends.
-const pendingEndings = new Map();
+// The log drafted into a telling, for the end card: the GM takes it,
+// changes it or leaves it out. With nothing logged there is no draft.
 function draftEndingFromLog(gid, quest, names) {
   let evs = [];
   try { evs = db.prepare('SELECT kind, text, gone FROM quest_events WHERE guild_id=? AND number=? ORDER BY at_ms').all(gid, quest.number); } catch {}
@@ -23728,42 +23899,143 @@ function draftEndingFromLog(gid, quest, names) {
   // 1700 on screen and posted whole).
   ].filter(Boolean).join('\n').slice(0, 1700);
 }
-async function offerDraftedEnding(interaction, gid, run, title) {
-  const party = getQuestMembers(gid, run.number, 'party');
-  // Already finished, or nobody to pay: the completion says so itself.
-  if (run.status === 'completed' || !(party.length || getQuestMembers(gid, run.number, 'departed').length))
-    return handleQuest(interaction, { sub: 'complete', group: 'run', number: run.number, summary: null, title });
-  const names = [];
-  for (const id of party) names.push(await getDisplayName(interaction.guild, id).catch(() => 'someone'));
-  const draft = draftEndingFromLog(gid, run, names);
-  if (!draft) return handleQuest(interaction, { sub: 'complete', group: 'run', number: run.number, summary: null, title });
-  const now = Date.now();
-  for (const [k, v] of pendingEndings) if (now - v.at > 30 * 60 * 1000) pendingEndings.delete(k);
-  const key = Math.random().toString(36).slice(2, 10);
-  pendingEndings.set(key, { gid, uid: interaction.user.id, number: run.number, title: title || null, draft, at: now });
-  const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(`sessend:use:${key}`).setLabel('\u2705 Use this').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId(`sessend:edit:${key}`).setLabel('\u270F\uFE0F Edit it').setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId(`sessend:none:${key}`).setLabel('End without a summary').setStyle(ButtonStyle.Secondary));
-  return interaction.reply({ ephemeral: true, allowedMentions: { parse: [] }, components: [row],
-    content: [`\u{1F4DC} **${questTag(run)}** \u2014 a summary drafted from the log. Used, it becomes the tale on the players\' chronicle and on everyone\'s record.`, '', draft.slice(0, 1700)].join('\n') });
+// ── The end card (T, 2026-12-07) ───────────────────────────────────────
+// /run time end, and /run time winddown, answer the GM with a private card
+// before anything is paid: the time, who is in it, the merits each, other
+// rewards, a title, the summary drafted from the log. A dropdown leaves
+// someone out of the pay; ✏️ Rewards and 📜 Summary open forms; ✅ Confirm
+// pays and ends it. What is set is kept on the run — through a restart,
+// and from the wind-down to the end — so the card comes back as it was
+// left. Merits left blank when an instance opened are set here.
+function runSettle(q) {
+  try { const s = JSON.parse(q?.settle || 'null'); return s && typeof s === 'object' && !Array.isArray(s) ? s : {}; } catch { return {}; }
 }
-async function handleSessionEnd(interaction) {
-  const [kind, what, key] = interaction.customId.split(':');
-  const p = pendingEndings.get(kind === 'sessendform' ? what : key);
-  if (!p || p.gid !== interaction.guild.id)
-    return interaction.reply({ ephemeral: true, content: '\u23F3 That draft has gone \u2014 run `/run time end` again.' });
-  if (interaction.user.id !== p.uid) return interaction.reply({ ephemeral: true, content: '\u274C That draft is another GM\'s.' });
-  if (kind === 'sessend' && what === 'edit') {
-    const { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder } = require('discord.js');
-    return interaction.showModal(new ModalBuilder().setCustomId(`sessendform:${key}`).setTitle('The summary').addComponents(
-      new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('summary').setLabel('How it went')
-        .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(4000).setValue(p.draft.slice(0, 4000)))));
+function saveSettle(gid, number, s) { updateQuest(gid, number, { settle: JSON.stringify({ ...s, at: Date.now() }) }); }
+// What the card would pay, as it stands.
+function endCardTerms(gid, q) {
+  const s = runSettle(q);
+  const everyone = [...new Set([...getQuestMembers(gid, q.number, 'party'), ...getQuestMembers(gid, q.number, 'departed')])];
+  const unpaid = (Array.isArray(s.unpaid) ? s.unpaid : []).filter(id => everyone.includes(id));
+  const merits = s.merits != null ? Number(s.merits) : (Number(q.merit_reward) > 0 ? Number(q.merit_reward) : null);
+  const rewards = s.rewards != null ? String(s.rewards) : String(q.rewards || '');
+  return { s, everyone, unpaid, paid: everyone.filter(id => !unpaid.includes(id)), merits, rewards, title: String(s.title || '') };
+}
+async function endCardNames(guild, gid, ids) {
+  const names = new Map();
+  for (const id of ids) names.set(id, await getDisplayName(guild, id).catch(() => 'someone'));
+  return names;
+}
+// The summary the card stands on: the GM's own, none, or the draft.
+function endCardSummary(gid, q, t, names) {
+  if (t.s.noSummary) return null;
+  if (t.s.summary != null) return String(t.s.summary);
+  return draftEndingFromLog(gid, q, getQuestMembers(gid, q.number, 'party').map(id => names.get(id) || 'someone'));
+}
+async function endCardView(guild, gid, q, mode, note = '') {
+  const { ActionRowBuilder: ER, ButtonBuilder: EB, ButtonStyle: ES, StringSelectMenuBuilder: ESel } = require('discord.js');
+  const t = endCardTerms(gid, q);
+  const names = await endCardNames(guild, gid, t.everyone);
+  const nm = (ids) => ids.map(id => names.get(id) || 'someone').join(', ');
+  const summary = endCardSummary(gid, q, t, names);
+  const runMs = quarterUp(questElapsed(q));
+  const wind = mode === 'wind';
+  const lines = [
+    note,
+    wind ? `\u{1F6CC} **${questTag(q)}** is winding down — the clock stopped at **${fmtElapsed(runMs)}**, and its party will be healed by the next rest. Settle it now, or later with \`/run time end\`:`
+      : `\u{1F3C1} **${questTag(q)}** — nothing is paid until you confirm:`,
+    `⏱️ **${fmtElapsed(runMs)}** · \u{1F465} ${nm(t.everyone) || 'nobody'}`,
+    t.merits == null ? '\u{1F396}️ Merits: **not set yet**' : `\u{1F396}️ **${t.merits}** merit${t.merits === 1 ? '' : 's'} each`,
+    t.rewards ? `\u{1F381} ${t.rewards.length > 300 ? `${t.rewards.slice(0, 300)}…` : t.rewards}` : '\u{1F381} No other rewards',
+    t.title ? `\u{1F3C5} Title: **${t.title}**` : '\u{1F3C5} No title',
+    t.unpaid.length ? `\u{1F4B8} Paid: ${nm(t.paid) || 'nobody'} — not ${nm(t.unpaid)}` : '\u{1F4B8} Paid: everyone in it',
+    summary ? `\u{1F4DC} **The summary**${t.s.summary != null ? '' : ' — drafted from the log, used unless you change it'}:\n${summary.length > 700 ? `${summary.slice(0, 700)}…` : summary}`
+      : '\u{1F4DC} No summary',
+  ];
+  const n = q.number, m = wind ? 'w' : 'e';
+  const rows = [];
+  if (t.everyone.length && t.everyone.length <= 25) rows.push(new ER().addComponents(new ESel().setCustomId(`rend:who:${n}:${m}`)
+    .setPlaceholder('Who is paid').setMinValues(0).setMaxValues(t.everyone.length)
+    .addOptions(t.everyone.map(id => ({ label: String(names.get(id) || 'someone').slice(0, 100), value: String(id), default: !t.unpaid.includes(id) })))));
+  const ok = new EB().setCustomId(`rend:ok:${n}:${m}`).setLabel(wind ? '✅ Pay & end now' : '✅ Confirm').setStyle(ES.Success);
+  const rw = new EB().setCustomId(`rend:rw:${n}:${m}`).setLabel(t.merits == null ? '✏️ Set rewards' : '✏️ Rewards').setStyle(t.merits == null ? ES.Primary : ES.Secondary);
+  const sum = new EB().setCustomId(`rend:sum:${n}:${m}`).setLabel('\u{1F4DC} Summary').setStyle(ES.Secondary);
+  const no = new EB().setCustomId(`rend:no:${n}:${m}`).setLabel(wind ? '⏳ Later' : '✖️ Cancel').setStyle(ES.Secondary);
+  // Rewards not yet set lead the row.
+  rows.push(new ER().addComponents(...(t.merits == null ? [rw, ok, sum, no] : [ok, rw, sum, no])));
+  return { content: lines.filter(Boolean).join('\n').slice(0, 1990), components: rows, allowedMentions: { parse: [] } };
+}
+// /run time end: the card, privately. Nothing ends until it is confirmed.
+async function offerEndCard(interaction, gid, run) {
+  await interaction.deferReply({ ephemeral: true });
+  return interaction.editReply(await endCardView(interaction.guild, gid, getQuest(gid, run.number) || run, 'end'));
+}
+async function handleEndCard(interaction) {
+  const [kind, what, nS, m] = interaction.customId.split(':');
+  const gid = interaction.guild.id, number = parseInt(nS, 10), mode = m === 'w' ? 'wind' : 'end';
+  const form = kind === 'rendf';
+  const answer = (o) => (form && !interaction.isFromMessage?.()) ? interaction.reply({ ephemeral: true, ...o }) : interaction.update(o);
+  if (!(await isGm(interaction.guild, interaction.user.id))) return interaction.reply({ ephemeral: true, content: '❌ Only a GM settles a run.' });
+  const q = getQuest(gid, number);
+  if (!q || q.status !== 'active')
+    return answer({ components: [], content: q?.status === 'completed' ? `✅ **${questTag(q)}** has already ended.` : '⏳ That run is not going any more.' });
+  const t = endCardTerms(gid, q);
+  const s = { ...t.s };
+  const again = async (note = '') => answer(await endCardView(interaction.guild, gid, getQuest(gid, number), mode, note));
+  if (!form && what === 'who') {
+    const picked = new Set((interaction.values || []).map(String));
+    s.unpaid = t.everyone.filter(id => !picked.has(String(id)));
+    saveSettle(gid, number, s);
+    return again();
   }
-  pendingEndings.delete(kind === 'sessendform' ? what : key);
-  const summary = kind === 'sessendform' ? String(interaction.fields.getTextInputValue('summary') || '').trim() : what === 'use' ? p.draft : null;
-  return handleQuest(interaction, { sub: 'complete', group: 'run', number: p.number, summary: summary || null, title: p.title });
+  if (!form && (what === 'rw' || what === 'sum')) {
+    const { ModalBuilder: EM, TextInputBuilder: ET, TextInputStyle: ETS, ActionRowBuilder: ER } = require('discord.js');
+    if (what === 'rw') {
+      const fm = new ET().setCustomId('merits').setLabel('Merits each — blank for none').setStyle(ETS.Short).setRequired(false).setMaxLength(6);
+      if (t.merits != null) fm.setValue(String(t.merits));
+      const fr = new ET().setCustomId('rewards').setLabel('Other rewards, for you to hand out').setStyle(ETS.Paragraph).setRequired(false).setMaxLength(1000);
+      if (t.rewards) fr.setValue(t.rewards.slice(0, 1000));
+      const ft = new ET().setCustomId('title').setLabel('A title everyone paid earns').setStyle(ETS.Short).setRequired(false).setMaxLength(60);
+      if (t.title) ft.setValue(t.title.slice(0, 60));
+      return interaction.showModal(new EM().setCustomId(`rendf:rw:${number}:${m}`).setTitle('Rewards')
+        .addComponents(new ER().addComponents(fm), new ER().addComponents(fr), new ER().addComponents(ft)));
+    }
+    const names = await endCardNames(interaction.guild, gid, t.everyone);
+    const now = endCardSummary(gid, q, t, names) || '';
+    const fs = new ET().setCustomId('summary').setLabel('How it went — blank for no summary').setStyle(ETS.Paragraph).setRequired(false).setMaxLength(4000);
+    if (now) fs.setValue(now.slice(0, 4000));
+    return interaction.showModal(new EM().setCustomId(`rendf:sum:${number}:${m}`).setTitle('The summary').addComponents(new ER().addComponents(fs)));
+  }
+  if (form && what === 'rw') {
+    const raw = String(interaction.fields.getTextInputValue('merits') || '').trim();
+    if (raw && !/^\d{1,6}$/.test(raw)) return again(`❌ Merits are a whole number — not **${raw.slice(0, 20)}**. Nothing was changed.`);
+    s.merits = raw ? parseInt(raw, 10) : 0;
+    s.rewards = String(interaction.fields.getTextInputValue('rewards') || '').trim().slice(0, 1000);
+    s.title = String(interaction.fields.getTextInputValue('title') || '').trim().slice(0, 60);
+    saveSettle(gid, number, s);
+    return again();
+  }
+  if (form && what === 'sum') {
+    const text = String(interaction.fields.getTextInputValue('summary') || '').trim();
+    if (text) { s.summary = text.slice(0, 4000); s.noSummary = false; } else { delete s.summary; s.noSummary = true; }
+    saveSettle(gid, number, s);
+    return again();
+  }
+  if (what === 'no') return interaction.update({ components: [], content: mode === 'wind'
+    ? '⏳ Later, then — what you set is kept, and `/run time end` brings this card back.'
+    : '✖️ Not ended — what you set is kept for `/run time end`.' });
+  if (what !== 'ok') return interaction.reply({ ephemeral: true, content: '❌ That button is not one I know.' });
+  if (isUnstarted(q)) return answer({ components: [], content: `❌ **${questTag(q)}** never started — \`/run time start\` starts it.` });
+  // Confirmed: the settled terms become the run's own, so its record, its
+  // card and the chronicle say what was paid; then it ends as it always has.
+  const names = await endCardNames(interaction.guild, gid, t.everyone);
+  const summary = endCardSummary(gid, q, t, names);
+  updateQuest(gid, number, { merit_reward: t.merits ?? 0, rewards: t.rewards || null });
+  await interaction.update({ components: [], content: `⏳ Ending **${questTag(q)}**…` });
+  await handleQuest(answerByFollowUps(interaction), { sub: 'complete', group: 'run', number, summary: summary || null, title: t.title || null, unpaid: t.unpaid });
+  const done = getQuest(gid, number);
+  return interaction.editReply({ components: [], content: done?.status === 'completed'
+    ? `✅ **${questTag(q)}** has ended and paid out — its card is in the room.`
+    : `⚠️ **${questTag(q)}** did not end — see why above.` }).catch(() => {});
 }
 
 // Launch: the GM's hand on a listing. Consumes the staged group into ONE
@@ -23821,10 +24093,10 @@ async function openRunThread(client, guild, gid, quest) {
     const kindW = enc ? INSTANCE_KINDS[instanceKindOf(quest)] : null;
     const aside = enc ? instanceAside(gid, quest) : null;
     const thread = await forum.threads.create({
-      name: `${enc ? `${kindW.icon} ` : ''}${questTag(quest)}`.slice(0, 100),
+      name: `${enc ? `${instanceIcon(quest)} ` : ''}${questTag(quest)}`.slice(0, 100),
       autoArchiveDuration: 10080,
       message: { content: [
-        enc ? `${kindW.icon} **${questTag(quest)}** — ${kindW.begins}.${aside ? ` _${aside}._` : ''}` : `⚔️ **${questTag(quest)}** — the party assembles.`,
+        enc ? `${instanceIcon(quest)} **${questTag(quest)}** — ${kindW.begins}.${aside ? ` _${capFirst(aside)}._` : ''}` : `⚔️ **${questTag(quest)}** — the party assembles.`,
         quest.gm_id ? `🎲 DM: <@${quest.gm_id}>` : '',
         roll.length ? `👥 ${roll.join(' ')}` : '',
         quest.record_all ? '\u{1F4DD} _Everything said in this thread is recorded for the quest\'s log._' : '',
@@ -24686,7 +24958,10 @@ async function handleQuest(interaction, forced) {
     try { logQuestEvent(gid, quest.number, 'note', 'Winding down — rewards being settled', interaction.user.id); } catch {}
     try { await syncQuestBook(interaction.client, interaction.guild, gid, getQuest(gid, quest.number)); } catch {}
     archiveHeaderTouch(interaction.client, interaction.guild, gid, getQuest(gid, quest.number));
-    const told = `✅ **${questTag(quest)}** is winding down — the clock stopped at **${fmtElapsed(stoppedAt)}**, and its party will be healed by the next rest. Finish with \`/run time end\` when the rewards are right.`;
+    // The GM is answered with the end card: settle the rewards now, or
+    // leave them for /run time end (T, 2026-12-07).
+    if (!interaction.deferred && !interaction.replied) await interaction.deferReply({ ephemeral: true });
+    const card = await endCardView(interaction.guild, gid, getQuest(gid, quest.number) || quest, 'wind');
     const room = quest.run_thread_id || quest.run_channel_id;
     if (room) {
       const ch = await interaction.client.channels.fetch(room).catch(() => null);
@@ -24694,12 +24969,12 @@ async function handleQuest(interaction, forced) {
       // and the party's review button (T, 2026-11-17); the GM is answered
       // first, as the scroll takes a moment to paint.
       if (ch) {
-        await interaction.reply({ ephemeral: true, content: told });
+        await interaction.editReply(card);
         await postWindDown(interaction.guild, gid, getQuest(gid, quest.number) || quest, ch, interaction.user.id).catch(e => console.error('[winddown]', e?.message || e));
         return;
       }
     }
-    return interaction.reply({ ephemeral: true, content: told });
+    return interaction.editReply(card);
   }
 
   if (sub === 'recap') {
@@ -24780,9 +25055,12 @@ async function handleQuest(interaction, forced) {
     if (quest.status === 'completed') return interaction.reply({ content: '❌ That quest is already completed.', ephemeral: true });
     if (isUnstarted(quest)) return interaction.reply({ ephemeral: true, content: `❌ **${questTag(quest)}** never started — \`/run time start\` starts it; \`/quest delete number:${quest.number}\` drops it.` });
     // Everyone seated when the story ended is paid — including anyone who
-    // departed during the winding-down (see the kick above).
+    // departed during the winding-down (see the kick above) — less any the
+    // GM left out on the end card (T, 2026-12-07). All of them are on the record.
     const party = [...new Set([...getQuestMembers(gid, number, 'party'), ...getQuestMembers(gid, number, 'departed')])];
     if (!party.length) return interaction.reply({ content: '❌ No party members to reward. Approve applicants first.', ephemeral: true });
+    const leftOut = new Set((forced && typeof forced === 'object' && Array.isArray(forced.unpaid)) ? forced.unpaid.map(String) : []);
+    const paid = party.filter(id => !leftOut.has(String(id)));
 
     // This does several network round-trips (name lookups, post refresh, optional
     // cross-channel announce) — defer so we never miss Discord's 3s ack window.
@@ -24791,7 +25069,7 @@ async function handleQuest(interaction, forced) {
 
     // Auto-award merits to each party member
     const awarded = [];
-    for (const id of party) {
+    for (const id of paid) {
       const after = quest.merit_reward > 0 ? addMerits(gid, id, quest.merit_reward) : getMerits(gid, id);
       if (quest.merit_reward > 0) {
         logHistory(gid, { kind: 'merit', userId: id, amount: quest.merit_reward, reason: questTag(quest), questNumber: quest.number, actorId: uid });
@@ -24808,8 +25086,8 @@ async function handleQuest(interaction, forced) {
     try {
       const wasWinding = !!quest.winding_down;
       updateQuest(gid, number, { completion_snapshot: JSON.stringify({
-        at: Date.now(), party, merits: quest.merit_reward || 0,
-        title: String(((forced && typeof forced === 'object') ? forced.title : null) ?? interaction.options?.getString?.('title') ?? '').trim().slice(0, 60) || null,
+        at: Date.now(), party: paid, merits: quest.merit_reward || 0,
+        title: String(((forced && typeof forced === 'object') ? forced.title : null) ?? '').trim().slice(0, 60) || null,
         wasWinding, elapsed: runMs }) });
     } catch {}
     await refreshQuestPost(interaction.client, interaction.guild, getQuest(gid, number));
@@ -24827,9 +25105,14 @@ async function handleQuest(interaction, forced) {
     } else {
       lines.push('_No merit reward set for this quest._');
     }
+    if (leftOut.size) {
+      const outNames = [];
+      for (const id of party.filter(x => leftOut.has(String(x)))) outNames.push(await getDisplayNameCached(interaction.guild, id, nameCache));
+      lines.push(`_Not paid: ${outNames.join(', ')}._`);
+    }
     if (quest.rewards) {
       const partyNames = [];
-      for (const id of party) partyNames.push(await getDisplayNameCached(interaction.guild, id, nameCache));
+      for (const id of paid) partyNames.push(await getDisplayNameCached(interaction.guild, id, nameCache));
       lines.push('', `🎁 **GM to distribute:** ${quest.rewards}`);
       lines.push(`Party: ${partyNames.join(', ')}`);
     }
@@ -24913,14 +25196,15 @@ async function handleQuest(interaction, forced) {
     // Finishing ends the winding-down state with everything else.
     try { updateQuest(gid, quest.number, { winding_down: 0 }); } catch {}
     const forcedC = (forced && typeof forced === 'object') ? forced : {};
-    const earned = (forcedC.title ?? interaction.options?.getString?.('title') ?? '').trim().slice(0, 60);
-    if (earned) {
-      for (const id of party) grantTitle(gid, id, earned, { source: questTag(quest), by: interaction.user.id });
-      lines.push('', `\u{1F3C5} **${earned}** \u2014 earned by ${party.length} adventurer${party.length === 1 ? '' : 's'}.`);
-      for (const id of party) ensureCharPage(interaction.client, interaction.guild, id, null, 'all').catch(() => {});
+    // The title and the tale come from the end card (T, 2026-12-07).
+    const earned = String(forcedC.title ?? '').trim().slice(0, 60);
+    if (earned && paid.length) {
+      for (const id of paid) grantTitle(gid, id, earned, { source: questTag(quest), by: interaction.user.id });
+      lines.push('', `\u{1F3C5} **${earned}** — earned by ${paid.length} adventurer${paid.length === 1 ? '' : 's'}.`);
+      for (const id of paid) ensureCharPage(interaction.client, interaction.guild, id, null, 'all').catch(() => {});
     }
     let taleUrls = {};
-    const tale = (forcedC.summary ?? interaction.options?.getString?.('summary') ?? '').trim();
+    const tale = String(forcedC.summary ?? '').trim();
     if (tale) taleUrls = await postQuestTale(interaction, gid, quest, tale, party).catch(() => ({}));
     const taleUrl = Object.values(taleUrls)[0] || null;
 
@@ -24931,7 +25215,7 @@ async function handleQuest(interaction, forced) {
 
     lines.push('', ...(taleUrl
       ? [`\u{1F4D6} [Read the tale](${taleUrl}) \u2014 it is on everyone's record too.`]
-      : !tale ? ['_No tale written yet \u2014 `/quest log number:' + number + ' text:\u2026` writes one for the players._'] : []));
+      : !tale ? ['_No tale written yet — `/quest run log number:' + number + ' text:…` writes one for the players._'] : []));
         lines.push(...(summaryUrl
       ? [`📒 [The GM record](${summaryUrl}) — timings, events and payouts, GM eyes only.`]      : ['_No quest log channel set, so the summary was not posted — a GM can set one with `/config channels questlog`._']));
     if (!logChId) lines.push(...summary.slice(2, 14));
@@ -30761,6 +31045,25 @@ async function sweepOldUpdatePosts(client, gid) {
 }
 
 const CHANGELOG = [
+  { key: '2026-12-07', gm: [
+      { line: '`/instance` is typed alone now, and asks what the run is with buttons: 🎯 Encounter or 🗝️ Quest from before the bot, then 🧭 Standalone or 🗺️ Part of a campaign',
+        detail: 'One private message, step by step. Part of a campaign lists the open campaigns — this room’s first — then that campaign’s chapters: one so far, for another session of it, or ➕ the next, numbered as it opens; a campaign with none yet goes straight to Part 1. An older quest asks when it began and the time already played, either left out if you like. Then the roster and Open, as before. `name:`, `merits:`, `preset:` and `record:` stay typed; `as:`, `campaign:`, `part:`, `started:` and `played:` are the buttons now. `quest:` still adopts a board quest that is running.' },
+      { line: 'Nothing is taken from the room `/instance` is typed in: an encounter opened in a campaign run’s room stands alone unless you say otherwise, and says “standalone” on its card and in the lists',
+        detail: 'It used to join that campaign quietly. `/campaign add` makes an encounter or an older quest a numbered chapter — `part:`, or the next — and `/campaign remove` stands it alone again. Runs already linked without a part stay as they are.' },
+      { line: 'Open needs nobody ticked: an instance can open empty, set up ahead, and its message tells you how to seat players — `/session add user:@Players` in its room, or with `name:` from anywhere',
+        detail: 'Its card says “In it: nobody yet” until someone is seated, and `/run time start` waits for at least one. Ticked players are seated as before, and the same line tells you how to seat the rest.' },
+      { line: 'Saved scenes are `/scene save|list|remove`; `/instance preset:` opens one',
+        detail: 'They moved out of `/instance` so it can be typed alone — Discord cannot run a command that also has subcommands.' },
+      { line: '`/run time end` brings up a private end card, and nothing is paid until you confirm: the time, who is paid, the merits, other rewards, a title and the summary drafted from the log',
+        detail: 'A dropdown leaves someone out of the pay; ✏️ Rewards sets the merits, other rewards and a title — **Set rewards** leads when the merits were left blank, as `/instance` now allows; 📜 Summary changes the draft or empties it for none; ✅ Confirm pays and ends it, ✖️ Cancel keeps it going. What you set is kept on the run, through a restart. `summary:` and `title:` are off `/run time end`; `/quest run log` still writes a tale afterwards, and ↩️ Reopen stays.' },
+      { line: '`/run time winddown` gives you the same card: ✅ Pay & end now, or ⏳ Later — what you set waits for `/run time end`',
+        detail: 'The clock has stopped and the party is free for the rests either way; the room still gets the run hour by hour, the story so far and 📝 Review this run.' },
+      { line: 'With no instance forum set, an instance will not open inside another run’s room, where the two would share one record',
+        detail: 'It is refused there, pointing at another channel or `/config channels questinstances`; if a forum is set but its room cannot be made, nothing is opened rather than the run landing in another’s room.' },
+    ], player: [
+      'A run can stand alone or be a numbered chapter of a campaign, and its card says which',
+      'A run’s end is settled privately by the GM before anything is paid, so the payout comes right the first time',
+    ] },
   { key: '2026-11-23', gm: [
       { line: '`/run time` keeps a run’s clock in one place, whatever opened it: `start`, `pause`, `resume`, `winddown`, `end`, `ready`, `adjust`, `show`, `list`',
         detail: 'Each finds its run as `/session` does — in its own room, or by `name:` and `run:`. `/session pause|resume|complete`, `/quest run start|pause|resume|ready|winddown|complete` and `/instance list` are gone; their work is here. `show` and `list` are open to everyone. `/timer` is untouched.' },
@@ -37971,28 +38274,23 @@ const slashCommands = [
       .addIntegerOption(o=>o.setName('number').setDescription('Which timer').setRequired(true).setAutocomplete(true))),
 
   new SlashCommandBuilder()
-    .setName('instance').setDescription('Open a run without the board \u2014 an encounter, a campaign chapter, an older quest (GM)')
-    .addSubcommand(s=>s.setName('start').setDescription('Open one \u2014 pick the party; it gets its own thread (GM)')
-      .addStringOption(o=>o.setName('name').setDescription('What is happening \u2014 blank when adopting with quest:').setRequired(false))
-      .addStringOption(o=>o.setName('as').setDescription('What sort of run \u2014 an encounter if blank').setRequired(false)
-        .addChoices({name:'\u{1F3AF} Encounter \u2014 on the fly',value:'encounter'},{name:'\u{1F4D6} Chapter of a campaign',value:'chapter'},{name:'\u{1F5DD}\uFE0F A quest from before the bot',value:'legacy'}))
-      .addIntegerOption(o=>o.setName('merits').setDescription('Merits each at the end (an older quest pays only this)').setRequired(false).setMinValue(0))
-      .addStringOption(o=>o.setName('campaign').setDescription('Part of a campaign (a chapter needs one)').setRequired(false).setAutocomplete(true))
-      .addIntegerOption(o=>o.setName('part').setDescription('A chapter\'s number \u2014 the next one if blank').setRequired(false).setMinValue(1))
-      .addStringOption(o=>o.setName('preset').setDescription('Start from a saved scene').setRequired(false).setAutocomplete(true))
-      .addIntegerOption(o=>o.setName('quest').setDescription('Or adopt a board quest already running: a room, and recording').setRequired(false).setAutocomplete(true))
-      .addBooleanOption(o=>o.setName('record').setDescription('true = keep every message typed in its thread for the log').setRequired(false))
-      .addStringOption(o=>o.setName('started').setDescription('An older quest: when it began, e.g. 12/09').setRequired(false))
-      .addStringOption(o=>o.setName('played').setDescription('An older quest: time already played before the bot, e.g. 6h or 2h30m').setRequired(false)))
-    .addSubcommandGroup(g => { g.setName('preset').setDescription('Saved scenes \u2014 start one in a single command (GM)');
-      g.addSubcommand(x=>x.setName('save').setDescription('Save a scene: name, merits, and the monsters it summons (GM)')
-        .addStringOption(o=>o.setName('name').setDescription('The scene, e.g. Bandits on the ridge').setRequired(true).setAutocomplete(true))
-        .addIntegerOption(o=>o.setName('merits').setDescription('Merits each at the end').setRequired(false).setMinValue(0))
-        .addStringOption(o=>o.setName('npcs').setDescription('Library monsters or NPCs to summon, e.g. Hollow x3, Hollow tank').setRequired(false).setAutocomplete(true)));
-      g.addSubcommand(x=>x.setName('list').setDescription('Every saved scene'));
-      g.addSubcommand(x=>x.setName('remove').setDescription('Forget a scene (GM)')
-        .addStringOption(o=>o.setName('name').setDescription('Which scene').setRequired(true).setAutocomplete(true)));
-      return g; }),
+    // Typed alone, it asks what the run is, button by button (T, 2026-12-07).
+    .setName('instance').setDescription('Open a run without the board — the buttons ask what it is (GM)')
+    .addStringOption(o=>o.setName('name').setDescription('What is happening — blank with preset: or quest:').setRequired(false))
+    .addIntegerOption(o=>o.setName('merits').setDescription('Merits each at the end — blank to settle them on the end card').setRequired(false).setMinValue(0))
+    .addStringOption(o=>o.setName('preset').setDescription('Start from a saved scene (/scene)').setRequired(false).setAutocomplete(true))
+    .addBooleanOption(o=>o.setName('record').setDescription('true = keep every message typed in its thread for the log').setRequired(false))
+    .addIntegerOption(o=>o.setName('quest').setDescription('Or adopt a board quest already running: a room, and recording').setRequired(false).setAutocomplete(true)),
+  // Saved scenes, moved out of /instance so it can be typed alone (T, 2026-12-07).
+  new SlashCommandBuilder()
+    .setName('scene').setDescription('Saved scenes — /instance preset: opens one in a single command (GM)')
+    .addSubcommand(x=>x.setName('save').setDescription('Save a scene: name, merits, and the monsters it summons (GM)')
+      .addStringOption(o=>o.setName('name').setDescription('The scene, e.g. Bandits on the ridge').setRequired(true).setAutocomplete(true))
+      .addIntegerOption(o=>o.setName('merits').setDescription('Merits each at the end').setRequired(false).setMinValue(0))
+      .addStringOption(o=>o.setName('npcs').setDescription('Library monsters or NPCs to summon, e.g. Hollow x3, Hollow tank').setRequired(false).setAutocomplete(true)))
+    .addSubcommand(x=>x.setName('list').setDescription('Every saved scene'))
+    .addSubcommand(x=>x.setName('remove').setDescription('Forget a scene (GM)')
+      .addStringOption(o=>o.setName('name').setDescription('Which scene').setRequired(true).setAutocomplete(true))),
   // /run time (T, 2026-11-23): a run's clock in one place, whatever opened
   // it. Every leaf but list takes name: and run: as /session does, or
   // nothing in the run's own room.
@@ -38009,14 +38307,12 @@ const slashCommands = [
       g.addSubcommand(s=>s.setName('resume').setDescription('Start it again on the quarter-hour \u2014 a wound-down run too (GM)')
         .addStringOption(o=>o.setName('name').setDescription('The run or quest listing \u2014 blank in its own room').setRequired(false).setAutocomplete(true))
         .addIntegerOption(o=>o.setName('run').setDescription('Which run of a listing \u2014 blank means the latest active one').setRequired(false).setAutocomplete(true)));
-      g.addSubcommand(s=>s.setName('winddown').setDescription('The story is over \u2014 the clock stops, the party rests while you settle rewards (GM)')
+      g.addSubcommand(s=>s.setName('winddown').setDescription('The story is over — the clock stops; the end card settles rewards now or later (GM)')
         .addStringOption(o=>o.setName('name').setDescription('The run or quest listing \u2014 blank in its own room').setRequired(false).setAutocomplete(true))
         .addIntegerOption(o=>o.setName('run').setDescription('Which run of a listing \u2014 blank means the latest active one').setRequired(false).setAutocomplete(true)));
-      g.addSubcommand(s=>s.setName('end').setDescription('Finish it \u2014 payout, chronicle, story; no summary drafts one from the log (GM)')
-        .addStringOption(o=>o.setName('name').setDescription('The run or quest listing \u2014 blank in its own room').setRequired(false).setAutocomplete(true))
-        .addIntegerOption(o=>o.setName('run').setDescription('Which run of a listing \u2014 blank means the latest active one').setRequired(false).setAutocomplete(true))
-        .addStringOption(o=>o.setName('summary').setDescription('Your telling of it \u2014 blank offers one drafted from the log').setRequired(false))
-        .addStringOption(o=>o.setName('title').setDescription('A title every survivor earns').setRequired(false).setAutocomplete(true)));
+      g.addSubcommand(s=>s.setName('end').setDescription('Finish it — a private card to confirm the pay, rewards and summary first (GM)')
+        .addStringOption(o=>o.setName('name').setDescription('The run or quest listing — blank in its own room').setRequired(false).setAutocomplete(true))
+        .addIntegerOption(o=>o.setName('run').setDescription('Which run of a listing — blank means the latest active one').setRequired(false).setAutocomplete(true)));
       g.addSubcommand(s=>s.setName('ready').setDescription('A ready check; the last tick gives you \u25B6\uFE0F Start if it has not started (GM)')
         .addStringOption(o=>o.setName('name').setDescription('The run or quest listing \u2014 blank in its own room').setRequired(false).setAutocomplete(true))
         .addIntegerOption(o=>o.setName('run').setDescription('Which run of a listing \u2014 blank means the latest active one').setRequired(false).setAutocomplete(true)));
@@ -38030,15 +38326,15 @@ const slashCommands = [
       g.addSubcommand(s=>s.setName('list').setDescription('Every run going, with its clock'));
       return g; }),
   new SlashCommandBuilder()
-    .setName('campaign').setDescription('The long arc \u2014 quests, mini-quests and encounters under one name (GM)')
+    .setName('campaign').setDescription('The long arc — board quests and numbered chapters under one name (GM)')
     .addSubcommand(s=>s.setName('create').setDescription('Name a new campaign (GM)')
       .addStringOption(o=>o.setName('name').setDescription('The campaign').setRequired(true))
       .addStringOption(o=>o.setName('description').setDescription('The player-facing premise').setRequired(false)))
-    .addSubcommand(s=>s.setName('add').setDescription('Link a quest or encounter to a campaign (GM)')
+    .addSubcommand(s=>s.setName('add').setDescription('Link a board quest, or make an instance a chapter (GM)')
       .addStringOption(o=>o.setName('campaign').setDescription('Which campaign').setRequired(true).setAutocomplete(true))
-      .addIntegerOption(o=>o.setName('quest').setDescription('Quest or encounter number').setRequired(true).setAutocomplete(true))
-      .addIntegerOption(o=>o.setName('part').setDescription('An instance: make it this numbered chapter of the campaign').setRequired(false).setMinValue(1)))
-    .addSubcommand(s=>s.setName('remove').setDescription('Unlink a quest or encounter (GM)')
+      .addIntegerOption(o=>o.setName('quest').setDescription('Quest or instance number').setRequired(true).setAutocomplete(true))
+      .addIntegerOption(o=>o.setName('part').setDescription('An instance: which chapter — the next one if blank').setRequired(false).setMinValue(1)))
+    .addSubcommand(s=>s.setName('remove').setDescription('Unlink a quest; a chapter stands alone again (GM)')
       .addIntegerOption(o=>o.setName('quest').setDescription('Quest or encounter number').setRequired(true).setAutocomplete(true)))
     .addSubcommand(s=>s.setName('note').setDescription('An arc-level beat between runs (GM)')
       .addStringOption(o=>o.setName('campaign').setDescription('Which campaign').setRequired(true).setAutocomplete(true))
@@ -38295,7 +38591,7 @@ const HELP_CATEGORIES = {
       '`/standing rank remove name:X` — delete a rank (GM)',
       '`/standing title grant|revoke|list title:... user:@Players|npc:X [source:]` \u2014 titles earned on quests or granted by a GM; they show on the character page and the NPC sheet',
       '`/standing association add|remove|list group:... user:@Players|npc:X [note:]` \u2014 the companies and causes someone stands with; `list group:` names everyone in one',
-      '`/run time end title:...` — every survivor earns the title, stamped with the quest it came from',
+      '`/run time end` — a title set under ✏️ Rewards on its end card is earned by everyone paid, stamped with the quest it came from',
     ],
   },
   quests: {
@@ -38345,16 +38641,16 @@ const HELP_CATEGORIES = {
       '`/config channels questinstances channel:#forum` — every started quest opens its own thread there, DM and members pulled in (Admin)',
       '`/quest handoff number:N gm:@GMs` — pass a quest to another GM; they become its DM (GM)',
       '_The first GM to approve an applicant becomes that quest\'s DM. When approvals reach the party size, that DM is pinged once._',
-      '`/run time start|pause|resume|winddown|end [name:] [run:]` — a run’s clock, whatever opened it; in its own room `name:` may be left blank. `start` begins the clock and the record — on a board quest it starts it, or launches a run under spin-off · `pause` and `resume` land the clock forward on the quarter-hour · `winddown` stops it while you settle rewards, and `resume` takes it back · `end [summary:] [title:]` pays out; leave `summary:` blank and one drafted from the log is offered (GM)',
+      '`/run time start|pause|resume|winddown|end [name:] [run:]` — a run’s clock, whatever opened it; in its own room `name:` may be left blank. `start` begins the clock and the record — on a board quest it starts it, or launches a run under spin-off · `pause` and `resume` land the clock forward on the quarter-hour · `winddown` stops it while you settle rewards, and `resume` takes it back · `end` brings up the end card, and nothing is paid until you confirm (GM)',
       '`/quest instance number:N [label:]` — run your own copy: it keeps the original\'s number and adds which run it is — `#002.2-Testing the waters · Blackfen party` (GM)',
       '`/run time ready|adjust|show|list` — `ready` a ready check: a tick per seated player, and the last tick turns its button into ▶️ Start for you when the run has not started · `adjust by:+30m` corrects the clock in quarter-hour steps, never below nought · `show` a run’s clock and `list` every run going, both open to everyone. A paused run, one winding down and one not yet started record nothing (GM)',
       '`/quest run note number:N text:... kind:rp|combat|note [public:true]` \u2014 mark a moment in the run\'s account',
       '`/quest run timeline number:N` \u2014 the raw log \u00b7 `/quest run recap number:N [post:true]` \u2014 a "previously on\u2026" drafted from it, private until you post it (GM)',
-      '`/run time winddown` — the story is over but rewards are not settled: the clock stops, the run stays live, its party is released to the rests and free to join other quests, and anyone kicked now is still paid at completion. The run’s room is shown, for everyone, the run hour by hour, the story so far as a PDF — every beat and every word said — and \u{1F4DD} Review this run; `/run time resume` runs it again (GM)',
+      '`/run time winddown` — the story is over but rewards are not settled: the clock stops, the run stays live, its party is released to the rests and free to join other quests, and anyone kicked now is still paid at completion. The run’s room is shown, for everyone, the run hour by hour, the story so far as a PDF — every beat and every word said — and \u{1F4DD} Review this run; you get the end card at once — ✅ Pay & end now, or ⏳ Later, keeping what you set for `/run time end`; `/run time resume` runs it again (GM)',
       '`/quest run log number:N text:...` \u2014 your telling of a finished run, into each player\'s chronicle thread; rewrites edit in place (GM)',
       '`/quest archive number:N [summary:]` \u2014 the final shelf. Leave `summary:` blank and a box opens for the final word; it goes on the record, into the run\'s thread and the GM quest log, and marks the campaign card. A completed quest stays completed on everyone\'s record (GM)',
       '**\u21A9\uFE0F Reopen** \u2014 a completion message carries a Reopen button for five minutes: the payout is reversed, this run\'s titles revoked, the party released; fix it and complete again (GM)',
-      '`/instance preset save name:... [merits:] [npcs:Hollow x3, Hollow tank]` \u2014 a saved scene; `/instance start ... preset:` runs it with the merits set and the monsters summoned as temps \u00b7 `/instance preset list|remove` (GM)',
+      '`/scene save name:... [merits:] [npcs:Hollow x3, Hollow tank]` — a saved scene; `/instance preset:` opens it with the merits set and the monsters summoned as temps · `/scene list|remove` (GM)',
       '`/gm check stalled` \u2014 what has stalled: winding-down runs, quiet encounters, staged parties never launched, idle campaigns, targets standing over a day, drafts, the week\u2019s reviews \u2014 each with the date it has stood since and a link to it. The GM forums carry the whole list: **gm-daily** at 08:00 each day, no ping, the day\u2019s restart reports beneath; **gm-weekly** each week with the week\u2019s activities; **gm-monthly** on the 1st with the month\u2019s figures and what has waited since before it \u2014 those two ping the GMs (GM)',
       '`/gm check usage` \u2014 sixty days of command use, quietest first \u2014 a report only; nothing is removed by it \u00b7 `/gm check rehearse` \u2014 a private sparring thread against a dummy the bot runs, to try new buttons before the table sees them (GM)',
       '`/help category:rules` \u2014 the live table rules, as the bot enforces them, for everyone. Every deploy posts **What\'s new** (the summary, then **In detail** beneath it) as a dated thread in the **gm-updates** forum, and the player half of the news in **updates** \u2014 the whole back-catalogue is there from the first boot; a day\'s entry that grows between two pushes is posted again whole. What each restart mended, the **Deploy mend**, goes beneath the day\'s list in **gm-daily**. Once a week the **chronicle** forum gets the players\' **Weekly chronicle**: quests completed, titles granted, fights won, the fallen, and the dice of the week (natural 20s and 1s, the biggest total) \u2014 nothing on a quiet week',
@@ -38366,10 +38662,10 @@ const HELP_CATEGORIES = {
       '`/session turn [action:] [who:]` — the order here: `show` for anyone, `next` (Done) for whoever\'s turn it is; `skip`, `back`, `pause`, `resume`, `close`, `add` (a newcomer rolls and takes their place by the same rule), `remove` and `end` are the GM\'s',
       '`/session clock [remind:] [skip:] [timeout:skip|auto] [reset:true]` — this channel\'s turn clock, for its fights and its initiative: minutes to the reminder (with ✍️ Still writing) and to the turn passing, 0 for never; `timeout:auto` has the bot attack for a quiet fighter instead of skipping them. Typing, a message or any press from the one it waits on holds the turn (GM)',
       '_One quest at a time: approving someone already seated on a live run prompts for a second press to override (audited), and a launch leaves them an applicant rather than double-booking them._',
-      '`/instance start name:... [as:] [merits:] [campaign:] [part:] [preset:] [record:true] [started:] [played:]` — open a run without the board: no listing, no applications. `as:` says what it is: **encounter** (the default) is a session on the fly; **chapter** is a numbered part of a campaign (`campaign:` needed, `part:` the next one if blank); **legacy** picks up a quest from before the bot (`started:` when it began, `played:` the time already played — `6h`, `2h30m` — banked into its clock) and pays only the merits you set. The bot lists every living character with HP and what is holding them; tick who is in it and press **Open** \u2014 it opens its own thread in quest-instances (where it was called if no forum is set), the party pulled in by mention. Nobody can join by themselves: `/session add` and `/session kick`. It opens with its clock held at nought (an older quest at its played time) and records nothing — no talk, rolls or story — until `/run time start`; a fight or an initiative called in its room before then asks whoever called it to ✅ Confirm, off the record, or ✖️ Deny. `/run time end` pays out, writes the chronicle and posts the review button. Instances do not count toward one-quest-at-a-time, and one not yet started holds nobody out of the rests; each keeps a quest’s clock \u2014 the hourly summary, the quarter-hour time check \u2014 and one left quiet six hours reminds the room and pings the GMs (GM)',
-      '`/instance start quest:N [record:true|false]` \u2014 adopt a board quest that is already running: it gets its room if it has none, and the recording switch. `record:true` keeps every message typed in the run\'s own thread for its log as table talk, every word, not only what goes through the bot — an edit corrects its line, a deletion takes it out; at completion it is in the story for everyone, under each speaker\'s name, and the raw transcript, as first typed, goes to the GMs; never re-posted by the hourly recap; typed rolls stay in the roll log, and a run with no thread of its own is not recorded; off by default (GM) · `/run time list` — every run going, its kind, where, and its clock, open to everyone',
-      '`/campaign create name:... [description:]` \u2014 the long arc: quests, mini-quests and encounters under one name, with a GM-only thread in the campaigns forum. `campaign:` on `/quest create` or `/instance start` links at birth (`as:chapter` numbers the parts); `/campaign add|remove` afterwards — `add part:N` makes an instance that numbered chapter, and a chapter unlinked is an encounter again. `note` for beats between runs, `status` for where things stand, `recap` across every run, `complete` to close it. Players get `/campaign show` \u2014 the premise, what is done, and their own part (GM)',
-      '`/run time end` — finish it; merits auto-awarded, other rewards listed; the run\'s story rides on the card as a PDF on parchment \u2014 the party, the length, every beat and every word said in order, each speaker\'s lines under their name, your tale \u2014 in numbered parts if it outgrows one file (GM)',
+      '`/instance name:... [merits:] [preset:] [record:true]` — open a run without the board: no listing, no applications. Buttons ask the rest, in one private message: 🎯 **Encounter** or 🗝️ **Quest from before the bot**; 🧭 **Standalone** or 🗺️ **Part of a campaign** — then which campaign (this room’s first) and which chapter: one so far, for another session of it, or ➕ the next; an older quest then asks when it began and the time already played (`6h`, `2h30m`), banked into its clock, and pays only the merits you set. Nothing is taken from the room it is typed in. `merits:` left blank is settled on the end card. Then the roster: every living character with HP and what is holding them; tick who is in it and press **Open** — or open it with nobody yet — and it opens its own thread in quest-instances, the party pulled in by mention, and tells you how to seat players: `/session add user:@Players` in its room, or with `name:` from anywhere; with no forum set it runs where it was called, never in another run’s room. Nobody can join by themselves: `/session add` and `/session kick`. It opens with its clock held at nought (an older quest at its played time) and records nothing — no talk, rolls or story — until `/run time start`; a fight or an initiative called in its room before then asks whoever called it to ✅ Confirm, off the record, or ✖️ Deny. `/run time end` pays out, writes the chronicle and posts the review button. Instances do not count toward one-quest-at-a-time, and one not yet started holds nobody out of the rests; each keeps a quest’s clock \u2014 the hourly summary, the quarter-hour time check \u2014 and one left quiet six hours reminds the room and pings the GMs (GM)',
+      '`/instance quest:N [record:true|false]` — adopt a board quest that is already running: it gets its room if it has none, and the recording switch. `record:true` keeps every message typed in the run\'s own thread for its log as table talk, every word, not only what goes through the bot — an edit corrects its line, a deletion takes it out; at completion it is in the story for everyone, under each speaker\'s name, and the raw transcript, as first typed, goes to the GMs; never re-posted by the hourly recap; typed rolls stay in the roll log, and a run with no thread of its own is not recorded; off by default (GM) · `/run time list` — every run going, its kind, where, and its clock, open to everyone',
+      '`/campaign create name:... [description:]` — the long arc: board quests and numbered chapters under one name, with a GM-only thread in the campaigns forum. `campaign:` on `/quest create` links a board quest at birth; `/instance` asks for a run of its own and numbers the chapters; `/campaign add|remove` afterwards — `add` makes an encounter or an older quest a chapter (`part:N`, or the next), and a chapter unlinked stands alone again. `note` for beats between runs, `status` for where things stand, `recap` across every run, `complete` to close it. Players get `/campaign show` \u2014 the premise, what is done, and their own part (GM)',
+      '`/run time end` — finish it, from a private end card: the time, who is paid (a dropdown leaves someone out), the merits each, other rewards and a title (✏️ Rewards; **Set rewards** leads when the merits were left blank), and the summary drafted from the log (📜 Summary changes it, or empties it for none); ✅ Confirm pays — nothing before. What you set is kept on the run, through a restart. Then merits are auto-awarded and other rewards listed; the run\'s story rides on the card as a PDF on parchment \u2014 the party, the length, every beat and every word said in order, each speaker\'s lines under their name, your tale \u2014 in numbered parts if it outgrows one file (GM)',
       '`/quest delete number:N` — remove a quest (GM)',
     ],
   },
@@ -38607,7 +38903,9 @@ async function routeButton(interaction) {
     if (interaction.customId.startsWith('storyrr:')) return handleStoryRerollButton(interaction);
     if (interaction.customId.startsWith('storygo:')) return handleStoryCarryOnButton(interaction);
     if (interaction.customId.startsWith('storyforce:')) return handleStoryForceButton(interaction);
-    if (interaction.customId.startsWith('sessend:')) return handleSessionEnd(interaction);
+    if (interaction.customId.startsWith('rend:')) return handleEndCard(interaction);
+    // The drafted-summary card before build V: its presses have gone.
+    if (interaction.customId.startsWith('sessend:')) return interaction.reply({ ephemeral: true, content: '⏳ That draft has gone — `/run time end` brings up the end card.' });
     if (interaction.customId.startsWith('init:')) return handleInitButton(interaction);
     if (interaction.customId.startsWith('fcall:')) return handleFightCallButton(interaction);
     if (interaction.customId.startsWith('fclock:')) return handleFightClockButton(interaction);
@@ -38993,6 +39291,7 @@ async function routeButton(interaction) {
     if (interaction.customId.startsWith('encgo:') || interaction.customId.startsWith('encno:')) {
       return handleEncounterPick(interaction);
     }
+    if (interaction.customId.startsWith('ins:')) return handleInstanceStep(interaction);
 
     if (interaction.customId === 'grpfree') {
       // Only the holder's own press matters. The words come first (the
@@ -39340,9 +39639,7 @@ async function handleInteraction(interaction) {
         return await interaction.respond(acShape(getAssocs(acGid, acSubject()).map(a => a.name))).catch(() => {});
       if (acCmd === 'standing' && acGrp === 'association' && acSub === 'add' && focusedOption.name === 'group')
         return await interaction.respond(acShape(assocGroupNames(acGid), { free: true })).catch(() => {});
-      if (focusedOption.name === 'title' && acCmd === 'run' && acSub === 'end')
-        return await interaction.respond(acShape(db.prepare('SELECT DISTINCT title FROM subject_titles WHERE guild_id=? ORDER BY title').all(acGid).map(r => r.title), { free: true })).catch(() => {});
-      if (acCmd === 'instance' && acGrp === 'preset' && acSub === 'save' && focusedOption.name === 'npcs') {
+      if (acCmd === 'scene' && acSub === 'save' && focusedOption.name === 'npcs') {
         const mons = db.prepare('SELECT name FROM library_monsters WHERE guild_id=? ORDER BY name').all(acGid).map(r => r.name);
         return await interaction.respond(acLastOf([...mons, ...acNpcNames()])).catch(() => {});
       }
@@ -39494,22 +39791,22 @@ async function handleInteraction(interaction) {
           .filter(c => !v || c.name.toLowerCase().includes(v)).slice(0, 25)).catch(() => {});
       }
       if (interaction.commandName === 'instance' && focusedOption.name === 'quest') {
-        // Board quests that are running \u2014 the ones /instance start can adopt.
+        // Board quests that are running — the ones /instance quest: can adopt.
         const v = String(focusedOption.value || '').toLowerCase();
         const rows = db.prepare("SELECT * FROM quests WHERE guild_id=? AND status='active' ORDER BY number DESC LIMIT 50").all(interaction.guild.id);
         return await interaction.respond(rows.map(q => ({ name: `${instanceIcon(q)} ${questTag(q)}${q.run_thread_id ? '' : ' \u00b7 no room yet'}`.slice(0, 100), value: q.number }))
           .filter(c => !v || c.name.toLowerCase().includes(v)).slice(0, 25)).catch(() => {});
       }
-      if (interaction.commandName === 'instance' && (focusedOption.name === 'preset' || (focusedOption.name === 'name' && interaction.options.getSubcommandGroup(false) === 'preset'))) {
+      if ((interaction.commandName === 'instance' && focusedOption.name === 'preset') || (interaction.commandName === 'scene' && focusedOption.name === 'name')) {
         const v = String(focusedOption.value || '').toLowerCase();
         const rows = db.prepare('SELECT name FROM encounter_presets WHERE guild_id=? ORDER BY name').all(interaction.guild.id);
         const out = rows.filter(r => !v || r.name.toLowerCase().includes(v)).slice(0, 24).map(r => ({ name: r.name.slice(0, 100), value: r.name }));
-        // `preset save name:` may be a new scene: the typed name leads the list.
+        // `/scene save name:` may be a new scene: the typed name leads the list.
         if (interaction.options.getSubcommand(false) === 'save' && v.trim() && !rows.some(r => r.name.toLowerCase() === v.trim()))
           out.unshift({ name: `\u270F\uFE0F New: ${String(focusedOption.value).trim().slice(0, 80)}`, value: String(focusedOption.value).trim().slice(0, 100) });
         return await interaction.respond(out.slice(0, 25)).catch(() => {});
       }
-      if (focusedOption.name === 'campaign' && ['campaign', 'instance', 'quest'].includes(interaction.commandName)) {
+      if (focusedOption.name === 'campaign' && ['campaign', 'quest'].includes(interaction.commandName)) {
         const v = String(focusedOption.value || '').toLowerCase();
         const rows = db.prepare("SELECT id, name, status FROM campaigns WHERE guild_id=? ORDER BY status, id").all(interaction.guild.id);
         return await interaction.respond(rows
@@ -39885,7 +40182,9 @@ async function handleInteraction(interaction) {
     }
     if (interaction.customId.startsWith('actvedit:') || interaction.customId.startsWith('actvall:')) return handleActivityEditModal(interaction);
     if (interaction.customId === 'actvw') return handleWriterModal(interaction);
-    if (interaction.customId.startsWith('sessendform:')) return handleSessionEnd(interaction);
+    if (interaction.customId.startsWith('rendf:')) return handleEndCard(interaction);
+    if (interaction.customId.startsWith('insf:')) return handleInstanceStep(interaction);
+    if (interaction.customId.startsWith('sessendform:')) return interaction.reply({ ephemeral: true, content: '⏳ That draft has gone — `/run time end` brings up the end card.' });
     if (interaction.customId === 'initnpc') return handleInitNpcModal(interaction);
     if (interaction.customId.startsWith('initrp:')) return handleInitRpModal(interaction);
     if (interaction.customId === 'fcallnpc') return handleFightCallNpcModal(interaction);
@@ -40148,6 +40447,12 @@ async function handleInteraction(interaction) {
   if (interaction.isStringSelectMenu?.() && interaction.customId.startsWith('encpick:')) {
     return handleEncounterPick(interaction).catch(e => console.error('[encpick]', e?.message || e));
   }
+  if (interaction.isStringSelectMenu?.() && interaction.customId.startsWith('ins:')) {
+    return handleInstanceStep(interaction).catch(e => console.error('[instance]', e?.message || e));
+  }
+  if (interaction.isStringSelectMenu?.() && interaction.customId.startsWith('rend:')) {
+    return handleEndCard(interaction).catch(e => console.error('[endcard]', e?.message || e));
+  }
   if (interaction.isStringSelectMenu?.() && interaction.customId.startsWith('actvscene:')) {
     return handleActivitySceneSelect(interaction).catch(e => console.error('[actvscene]', e?.message || e));
   }
@@ -40346,6 +40651,7 @@ async function handleInteraction(interaction) {
       if (exSub === 'heal') return await handleGmHeal(interaction);
     }
     if (interaction.commandName === 'instance') return await handleEncounter(interaction);
+    if (interaction.commandName === 'scene') return await handleScene(interaction);
     if (interaction.commandName === 'campaign') return await handleCampaign(interaction);
     if (interaction.commandName === 'target') return await handleTarget(interaction);
     if (interaction.commandName === 'button') return await handleButton(interaction);
